@@ -1490,7 +1490,7 @@ function renderDemo(s){
   ].filter(Boolean);
   $('demoWarn').hidden = !warn.length;
   $('demoWarn').textContent = warn.join(' ');
-  $('demoSkip').disabled = demoBusy || !d.active || !s.vent_rest_remaining;
+  $('demoSkip').disabled = demoBusy || !d.active || !(s.vent_rest_remaining || (s.vent_held && s.vent_held.waiting));
   $('demoOff').disabled = demoBusy || !d.active;
 }
 
@@ -1719,6 +1719,15 @@ const remainText = sec => sec < 120 ? `${sec}초` : `${Math.round(sec / 60)}분`
 function friendlyReason(s){
   if(s.source === 'auto'){
     const rule = s.last_rule;
+    // 비·강풍 등으로 환기를 멈춘 경우: 괜찮아지면 남은 시간만큼 이어서 함
+    const held = s.vent_held;
+    if(held){
+      const left = remainText(held.left);
+      if(rule === 'rain') return `${(s.weather || {}).precipitation === 'snow' ? '눈이' : '비가'} 와서 멈췄어요 · 그치면 ${left} 더 환기해요`;
+      if(rule === 'wind') return `바람이 강해서 멈췄어요 · 잦아들면 ${left} 더 환기해요`;
+      if(rule === 'no_air') return `바깥 정보가 없어서 멈췄어요 · 확인되면 ${left} 더 환기해요`;
+      if(rule === 'vent_hold') return `곧 이어서 환기해요 · ${left} 남음`;
+    }
     if(rule === 'rain') return (s.weather || {}).precipitation === 'snow' ? '눈이 와서 닫았어요' : '비가 와서 닫았어요';
     if(rule === 'vent' || rule === 'vent_short'){
       const text = (rule === 'vent_short' ? VENT_SHORT_TEXT : VENT_TEXT)[s.vent_trigger] || '환기하고 있어요';

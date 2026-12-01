@@ -101,6 +101,7 @@ state = {
     "vent_started_at": None,     # 지금 환기를 시작한 시각 (ISO)
     "vent_trigger": None,        # 지금 환기를 하는 이유: schedule(정기) / co2 / indoor_pm
     "vent_short": False,         # 바깥이 나빠서 짧게(10분) 하는 환기인가
+    "vent_held": None,           # 비·강풍 등으로 멈춘 환기 {"elapsed", "left", "trigger", "short", "at"(멈춘 시각), "skip_wait"(5분 건너뛰기)}
     "vent_rest_until": None,     # 환기 후 쉬는 시간이 끝나는 시각 (ISO)
     "vent_end_reason": None,     # 마지막 환기가 끝난 이유: time(시간 다 됨) / early(일찍 닫음) / outdoor(바깥 나빠짐)
     "last_vent_end": None,       # 마지막 환기가 끝난 시각 (ISO)
@@ -147,6 +148,11 @@ PM10_VBAD, PM25_VBAD = 150, 75    # 초과면 바깥 '매우나쁨'
 INDOOR_PM_GAP = 5                 # 실내 미세먼지가 바깥보다 이만큼 이상 높고
 INDOOR_PM_MIN = {"pm25": 15, "pm10": 30}   # 이 값 이상일 때만 '실내가 더 탁함' (둘 다 깨끗한데 여는 것 방지)
 INDOOR_STALE_SECONDS = 300        # 센서값이 이보다 오래됐으면 판단에 쓰지 않음 (라즈베리파이 꺼짐)
+# 비·강풍·바깥 미세먼지 정보 없음으로 멈춘 환기는 괜찮아지면 이어서 함 (아래 시간은 직접 정한 값)
+HOLD_RULES = ("rain", "wind", "no_air")
+HOLD_WAIT_SECONDS = 5 * 60        # 닫힌 뒤 최소 이만큼 지나야 이어서 함 (비가 오다 그치기를 반복해도 바로바로 여닫지 않게)
+HOLD_MAX_SECONDS = 60 * 60        # 이보다 오래 멈췄으면 남은 시간을 버리고 새로 판단
+HOLD_MIN_LEFT_SECONDS = 3 * 60    # 남은 시간이 이보다 짧으면 환기가 끝난 것으로 봄
 SENSOR_FIELD_STALE_SECONDS = 30   # 항목별(CO₂, 미세먼지 등)로 이보다 오래 새 값이 없으면 그 항목만 쓰지 않음
 # 빗물 센서 (SZH-SSBH-022 + MCP3008, 0.0 = 물에 덮임 ~ 1.0 = 완전 건조)
 RAIN_WET_BELOW = 0.55             # 이 미만이면 '젖음' (0.55~0.79 보슬비·한두 방울은 무시)
@@ -401,7 +407,7 @@ def slot_key(slot):
 DEMO_SECONDS = 30 * 60             # 마지막으로 값을 바꾼 뒤 이 시간이 지나면 자동으로 꺼짐
 DEMO_TAG = "[시연] "               # 시연 중에 창문을 여닫은 기록 앞에 붙임
 # 시연이 끝나면 되돌릴 실제 운영 정보 (시연 때문에 진짜 정기 환기·쉬는 시간이 달라지지 않게)
-DEMO_KEEP = ("vent_rest_until", "vent_end_reason", "last_vent_end", "wind_hold", "slot_done")
+DEMO_KEEP = ("vent_held", "vent_rest_until", "vent_end_reason", "last_vent_end", "wind_hold", "slot_done")
 decide_lock = threading.RLock()    # 자동 판단과 시연 켜기/끄기를 한 번에 하나씩 (기록 순서가 섞이지 않게)
 
 
@@ -451,6 +457,7 @@ def judge_context(snap, now_dt, slot_due):
         "now": now_dt, "vent": vent,
         # 쉬는 중에도 열 수 있는 상태: CO₂ 매우 높음이 30초 계속 + 닫힌 지 5분 지남 (환기 주기 테스트에서는 쓰지 않음)
         "urgent_ready": not VENT_CYCLE_TEST and closed_long and snap.get("co2_high_for", 0) >= URGENT_CONFIRM_SECONDS,
+        "held": snap.get("vent_held"),
         "resting": bool(rest and now_dt < rest),
         "rest_left": max(0, round((rest - now_dt).total_seconds())) if rest else 0,
         "wind_hold": bool(snap.get("wind_hold")),
@@ -462,12 +469,29 @@ def judge_context(snap, now_dt, slot_due):
     }
 
 
+def safety_block(weather, air, ctx):
+    """창문을 열면 안 되는 안전 이유 (규칙, 기록할 말). 없으면 None"""
+    if not weather or not air:
+        return "no_data", "데이터 수신 실패 → 안전모드"
+    if weather.get("precipitation_code", 0) != 0:
+        return "rain", f"강수({weather.get('precipitation')}) → 닫힘"
+    if ctx.get("rain_sensor"):
+        return "rain", "빗물 센서 비 감지 → 닫힘"
+    wind = judge_wind(weather) or 0
+    if wind >= WIND_CLOSE or (ctx.get("wind_hold") and wind >= WIND_REOPEN):
+        return "wind", f"강풍({wind}m/s) → 닫힘"
+    if outdoor_level(air) is None:                    # 응답은 왔지만 PM10·PM2.5 값이 둘 다 없음 → 바깥이 깨끗한지 모름
+        return "no_air", "미세먼지 정보 없음(PM10·PM2.5) → 닫힘"
+    return None
+
+
 def decide_window(weather, air, indoor=None, ctx=None):
     """바깥 날씨·대기질 + 실내 센서 + 지금 상황(ctx)으로 open/closed 판단
     순서: ① 안전(비·강풍·바깥 매우나쁨) → ② 일정(정기 환기) → ③ 센서(환기가 필요할 때)
     rule: 어떤 규칙으로 결정됐는지 (대시보드 '판단 근거'·'쉬운 말' 이유 표시용)
       no_data / no_air / rain / wind / outdoor_vbad / outdoor_bad : 닫힘
       vent(30분) / vent_short(10분) : 시간을 정해 열림.  trigger: schedule / co2 / indoor_pm
+      vent_hold : 멈춘 환기를 이어서 하기 전에 기다리는 중이라 닫힘
       vent_rest : 환기 후 쉬는 중이라 닫힘 / idle : 환기할 필요가 없어 닫힘
     start: 새로 환기를 시작함 / ended: 진행 중이던 환기를 끝냄 (time / early / outdoor)"""
     ctx = ctx or {}
@@ -475,26 +499,16 @@ def decide_window(weather, air, indoor=None, ctx=None):
     vent = ctx.get("vent")
     closed = lambda rule, reason, **more: {"window_status": "closed", "rule": rule, "reason": reason, **more}
 
-    if not weather or not air:
-        return closed("no_data", "데이터 수신 실패 → 안전모드")
+    # ── ① 안전: 언제든 닫음 (환기 중이어도 중단) ──
+    blocked = safety_block(weather, air, ctx)
+    if blocked:
+        return closed(*blocked)
 
-    wind = judge_wind(weather) or 0
-    pty = weather.get("precipitation_code", 0)
     pm10, pm25 = air.get("pm10"), air.get("pm25")
     indoor = indoor or {}
     co2 = indoor.get("co2")
     dirty = indoor_dirtier(indoor, air)
     level = outdoor_level(air)
-
-    # ── ① 안전: 언제든 닫음 (환기 중이어도 중단) ──
-    if pty != 0:
-        return closed("rain", f"강수({weather.get('precipitation')}) → 닫힘")
-    if ctx.get("rain_sensor"):
-        return closed("rain", "빗물 센서 비 감지 → 닫힘")
-    if wind >= WIND_CLOSE or (ctx.get("wind_hold") and wind >= WIND_REOPEN):
-        return closed("wind", f"강풍({wind}m/s) → 닫힘")
-    if level is None:                                 # 응답은 왔지만 PM10·PM2.5 값이 둘 다 없음 → 바깥이 깨끗한지 모름
-        return closed("no_air", "미세먼지 정보 없음(PM10·PM2.5) → 닫힘")
 
     # ── 환기 중: 계속 열어 둘지, 끝낼지 ──
     if vent:
@@ -511,6 +525,10 @@ def decide_window(weather, air, indoor=None, ctx=None):
             return done("early", f"충분히 환기됨(CO₂ {co2:.0f}ppm) → 일찍 닫힘")
         return {"window_status": "open", "rule": "vent_short" if vent["short"] else "vent",
                 "trigger": vent["trigger"], "reason": "환기 중"}
+
+    # ── 멈춘 환기가 있음: 이어서 할 때까지 닫아 둠 (이어서 할지는 check_held_vent 가 정함) ──
+    if ctx.get("held"):
+        return closed("vent_hold", "멈춘 환기를 곧 이어서 함 → 닫힘")
 
     # ── 환기 후 쉬는 중: 다시 열지 않음 (CO₂ 매우 높음이 계속되고 바깥이 좋음·보통이면 예외) ──
     urgent = ctx.get("urgent_ready") and co2 is not None and co2 >= CO2_URGENT and level == "ok"
@@ -650,7 +668,12 @@ def explain_window(weather, air, indoor, decision, ctx=None):
         i_v, o_v, name = pairs[0]
         add("indoor_pm", "ok", "실내 미세먼지는 괜찮아요", f"{name} 실내 {num(i_v)} · 바깥 {num(o_v)}")
 
-    # 7) 환기 후 쉬는 시간
+    # 7) 비·강풍 등으로 멈춘 환기
+    held = ctx.get("held")
+    if held:
+        add("hold", "warn", "환기를 잠시 멈췄어요", f"괜찮아지면 {dur_text(round(held['left']))} 이어서 해요", rule == "vent_hold")
+
+    # 8) 환기 후 쉬는 시간
     if ctx.get("resting"):
         early = " · CO₂ 매우 높음이 계속되면 일찍 열어요" if not VENT_CYCLE_TEST and level == "ok" and (co2 or 0) >= CO2_URGENT else ""
         add("rest", "warn", "환기 후 쉬는 중이에요", f"{dur_text(ctx.get('rest_left', 0))} 남음{early}", rule == "vent_rest")
@@ -855,6 +878,42 @@ def clear_vent():
     state["vent_short"] = False
 
 
+def check_held_vent(weather, air, indoor, now_dt):
+    """비·강풍 등으로 멈춘 환기를 이어서 할지 정함 (state_lock 을 잡은 채로, 판단하기 전에 호출). 이어서 하면 True
+    - 1시간 넘게 멈췄으면 버리고 새로 판단 / 아직 위험하거나 닫힌 지 5분이 안 됐으면 기다림
+    - 바깥이 나빠졌거나 실내가 이미 좋아졌으면 환기를 끝냄 → 멈춘 시각부터 쉰 것으로 봄"""
+    held = state["vent_held"]
+    if not held:
+        return False
+    at = datetime.fromisoformat(held["at"])
+    waited = (now_dt - at).total_seconds()
+    if waited > HOLD_MAX_SECONDS:
+        state["vent_held"] = None
+        return False
+    if safety_block(weather, air, judge_context(state, now_dt, False)) or (waited < HOLD_WAIT_SECONDS and not held["skip_wait"]):
+        return False
+
+    state["vent_held"] = None
+    co2 = indoor.get("co2")
+    pm_known = any(indoor.get(k) is not None and air.get(k) is not None for k in ("pm25", "pm10"))
+    clean = co2 is not None and co2 < CO2_CLEAR and not indoor_dirtier(indoor, air)
+    # 10분을 채웠으면 일찍 닫기와 같은 기준. 못 채웠으면 CO₂·미세먼지를 모두 알 때만 끝냄
+    # (정기 환기는 센서가 재지 못하는 오염물질 때문에도 하므로 10분을 채우기 전에는 끝내지 않음)
+    enough = clean and (held["elapsed"] >= EARLY_CLOSE_SECONDS or (pm_known and held["trigger"] != "schedule"))
+    if outdoor_level(air) != "ok" or enough:
+        state["last_vent_end"] = held["at"]
+        state["vent_end_reason"] = "early" if enough else "outdoor"
+        state["vent_rest_until"] = (at + timedelta(seconds=rest_seconds())).isoformat()
+        return False
+    _resume_vent(held, now_dt)
+    state["vent_rest_until"] = None
+    slot = current_slot(now_dt)
+    if slot:                                           # 정기 시간대와 겹치면 그 회차를 한 것으로 침 (두 번 환기하지 않게)
+        state["slot_done"] = slot_key(slot)
+        state["slot_pending"] = None
+    return True
+
+
 @one_at_a_time
 def apply_auto_decision(weather, air, indoor, quiet=False):
     """판단하고 그 결과를 상태에 반영
@@ -867,9 +926,11 @@ def apply_auto_decision(weather, air, indoor, quiet=False):
         wind = judge_wind(weather) or 0
         state["wind_hold"] = wind >= WIND_CLOSE or (bool(state.get("wind_hold")) and wind >= WIND_REOPEN)
 
+        usable = usable_indoor(indoor, now_dt)
+        continued = check_held_vent(weather, air, usable, now_dt)     # 비·강풍 등으로 멈췄던 환기를 이어서 함
         slot_due, notes = update_schedule(now_dt)
         ctx = judge_context(state, now_dt, slot_due)
-        decision = decide_window(weather, air, usable_indoor(indoor, now_dt), ctx)
+        decision = decide_window(weather, air, usable, ctx)
         decision["demo"] = bool(demo)
 
         prev_status = state["window_status"]
@@ -889,11 +950,16 @@ def apply_auto_decision(weather, air, indoor, quiet=False):
                 if slot:                               # 정기 시간대에 한 환기는 그 회차를 한 것으로 침
                     state["slot_done"] = slot_key(slot)
                     state["slot_pending"] = None
-            elif was_venting and decision["window_status"] == "closed":   # 환기 끝 → 쉬는 시간 시작
+            elif was_venting and decision["window_status"] == "closed":
+                left = _vent_left(now_dt)
                 clear_vent()
-                state["last_vent_end"] = now_dt.isoformat()
-                state["vent_end_reason"] = decision.get("ended")
-                state["vent_rest_until"] = (now_dt + timedelta(seconds=rest_seconds())).isoformat()
+                if (decision["rule"] in HOLD_RULES and left and left["left"] >= HOLD_MIN_LEFT_SECONDS
+                        and not VENT_CYCLE_TEST):      # 비·강풍 등으로 멈춤 → 끝난 게 아니므로 쉬지 않고 남은 시간을 저장
+                    state["vent_held"] = {**left, "at": now_dt.isoformat(), "skip_wait": False}
+                else:                                  # 환기 끝 → 쉬는 시간 시작
+                    state["last_vent_end"] = now_dt.isoformat()
+                    state["vent_end_reason"] = decision.get("ended")
+                    state["vent_rest_until"] = (now_dt + timedelta(seconds=rest_seconds())).isoformat()
             state["window_status"] = decision["window_status"]
             state["decided_at"] = now_str()
             state["last_rule"] = decision["rule"]
@@ -912,8 +978,8 @@ def apply_auto_decision(weather, air, indoor, quiet=False):
     # 자동 판단은 상태가 바뀔 때만 기록 (같은 기록이 계속 쌓이지 않게)
     if prev_status != decision["window_status"]:
         reason = decision["reason"]
-        if decision["window_status"] == "open" and not starting:      # 새로 시작한 게 아닌데 열림 = 시연 뒤 이어서 환기
-            reason = f"{RESUME_WHY.get(decision['trigger'], '환기')} → 시연 뒤 이어서 환기"
+        if decision["window_status"] == "open" and not starting:      # 새로 시작한 게 아닌데 열림 = 멈췄던 환기를 이어서 함
+            reason = f"{RESUME_WHY.get(decision['trigger'], '환기')} → {'이어서 환기' if continued else '시연 뒤 이어서 환기'}"
         add_event("window", (DEMO_TAG if demo else "") + reason, "auto", decision["window_status"])
     return decision
 
@@ -946,9 +1012,16 @@ RESUME_WHY = {"schedule": "정기 환기", "co2": "CO₂ 높음", "indoor_pm": "
 
 
 def _pause_vent(now_dt):
-    """하던 실제 환기를 멈출 때 남길 정보 (state_lock 을 잡은 채로 호출). 환기 중이 아니면 None
+    """시연을 켤 때 하던 실제 환기의 정보 (state_lock 을 잡은 채로 호출). 환기 중이 아니면 None"""
+    if state["mode"] != "auto" or state["window_status"] != "open":
+        return None
+    return _vent_left(now_dt)
+
+
+def _vent_left(now_dt):
+    """진행 중인 환기를 멈출 때 남길 정보 (state_lock 을 잡은 채로 호출). 환기 정보가 없거나 시간이 다 됐으면 None
     elapsed: 지금까지 환기한 시간, left: 남은 시간 (초)"""
-    if state["mode"] != "auto" or state["window_status"] != "open" or not state["vent_end_at"]:
+    if not state["vent_end_at"]:
         return None
     left = (datetime.fromisoformat(state["vent_end_at"]) - now_dt).total_seconds()
     if left <= 0:
@@ -990,7 +1063,7 @@ def start_demo(values, preset):
             paused = _pause_vent(now_dt)               # 하던 실제 환기는 끝난 게 아니라 잠시 멈춘 것 → 끌 때 이어서 함
             was_open = _close_for_demo_switch()
             saved = {k: state[k] for k in DEMO_KEEP}
-            state.update(vent_rest_until=None, vent_end_reason=None, wind_hold=False)
+            state.update(vent_held=None, vent_rest_until=None, vent_end_reason=None, wind_hold=False)
         else:
             saved, paused = state["demo"]["saved"], state["demo"]["paused"]
         state["demo"] = {"values": values, "preset": preset, "saved": saved, "paused": paused,
@@ -1205,6 +1278,11 @@ async def get_status():
     snap["vent_remaining"] = remain(snap.get("vent_end_at"))
     rest = remain(snap.get("vent_rest_until"))
     snap["vent_rest_remaining"] = rest if rest else None
+    held = snap["vent_held"]                                                     # 비·강풍 등으로 멈춘 환기 (남은 초, 기다리는 중인지)
+    snap["vent_held"] = None if not held else {
+        "left": round(held["left"]),
+        "waiting": not held["skip_wait"] and (now_dt - datetime.fromisoformat(held["at"])).total_seconds() < HOLD_WAIT_SECONDS,
+    }
     snap["demo"] = {                                                             # 시연 모드 (enabled: 메뉴를 보여 줄지)
         "enabled": DEMO_MODE, "active": bool(demo),
         "preset": demo["preset"] if demo else None, "values": demo["values"] if demo else None,
@@ -1256,8 +1334,9 @@ async def set_mode(req: ModeRequest):
         changed = state["mode"] != req.mode
         state["mode"] = req.mode
         clear_vent()                     # ★ 자동 환기 진행 중이었다면 취소
-        if state["demo"]:                # 시연 때문에 멈춰 둔 실제 환기도 취소
-            state["demo"] = {**state["demo"], "paused": None}
+        state["vent_held"] = None        # 비·강풍 등으로 멈춘 환기도 취소
+        if state["demo"]:                # 시연 때문에 멈춰 두거나 보관해 둔 실제 환기도 취소
+            state["demo"] = {**state["demo"], "paused": None, "saved": {**state["demo"]["saved"], "vent_held": None}}
         state["slot_pending"] = None
         state["updated_at"] = now_str()
 
@@ -1319,13 +1398,15 @@ async def stop_demo():
 
 @app.post("/api/demo/skip-rest")
 async def skip_demo_rest():
-    """환기 후 쉬는 시간 건너뛰기 (시연 중에만)"""
+    """환기 후 쉬는 시간, 또는 멈춘 환기를 이어서 하기 전의 5분 건너뛰기 (시연 중에만)"""
     _need_demo_mode()
     with decide_lock:
         with state_lock:
             if state["demo"] is None:
                 raise HTTPException(409, "시연 모드가 꺼져 있어요")
             state["vent_rest_until"] = None
+            if state["vent_held"]:
+                state["vent_held"] = {**state["vent_held"], "skip_wait": True}
             state["last_rule"] = None
             state["updated_at"] = now_str()
         recheck_auto()
