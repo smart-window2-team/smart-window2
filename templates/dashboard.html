@@ -872,6 +872,10 @@ function airVerdict(s, indoorOk){
              sub: '바람이 4m/s 아래로 잦아들면 다시 열 수 있어요' };
   }
   const out = worstGrade([gradePM10(a.pm10), gradePM25(a.pm25)]);
+  if(out === 'unknown'){                            // PM10·PM2.5 를 둘 다 모름
+    return { tone:'warn', icon:'alert', title:'바깥 미세먼지 정보가 없어요',
+             sub: auto ? '정보를 다시 받을 때까지 창문을 닫아 둘게요' : '창문을 닫아 두는 게 좋아요' };
+  }
   if(out === 'vbad'){
     return { tone:'bad', icon:'dust', title:'바깥 미세먼지가 매우 나빠요',
              sub: auto ? '창문을 닫아 두고, 실내가 많이 답답할 때만 잠깐 열게요' : '창문을 닫아 두는 게 좋아요' };
@@ -909,7 +913,7 @@ function setCompareRow(id, v, emptyText, stale){
 }
 
 function compareNote(o, i, indoorState){
-  if(!has(o)) return '바깥 측정값이 없어요 · 측정소 점검 중일 수 있어요';
+  if(!has(o)) return '바깥 초미세먼지 값이 없어서 비교할 수 없어요';
   if(indoorState === 'none') return '실내 센서가 연결되면 바깥과 비교해 드려요';
   if(!has(i)) return '실내 초미세먼지 값이 아직 없어요';
   if(indoorState === 'stale') return '실내 값은 연결이 끊기기 전 마지막 값이에요';
@@ -932,7 +936,7 @@ function renderAir(s, conn){
   $('avSub').textContent = v.sub;
 
   // ② 바깥 · 실내 비교
-  setCompareRow('cmpOut', s.refreshing ? null : a.pm25, s.refreshing ? '불러오는 중' : '-');
+  setCompareRow('cmpOut', s.refreshing ? null : a.pm25, s.refreshing ? '불러오는 중' : s.air ? pmMissing(a, 'pm25') : '-');
   setCompareRow('cmpIn', hasIndoor ? i.pm25 : null, '센서 연결 대기 중', stale);
   $('cmpNote').textContent = s.refreshing ? '새 위치 정보를 불러오는 중…'
     : compareNote(a.pm25, i.pm25, !hasIndoor ? 'none' : stale ? 'stale' : 'ok');
@@ -1000,6 +1004,15 @@ function renderSource(s){
   $('dataSource').innerHTML = `${at}기상청 · 에어코리아 <svg class="ic ic-xs"><use href="#i-chevron"/></svg>`;
 }
 
+// 바깥 미세먼지: 값이 없으면 이유("측정소 통신장애"), 다른 측정소에서 가져온 값이면 그 측정소 이름
+const pmMissing = (a, key) => a[`${key}_flag`] ? `측정소 ${a[`${key}_flag`]}` : '측정값 없음';
+function outdoorPm(key){
+  const a = lastState.air;
+  if(!a) return '-';
+  if(!has(a[key])) return `<span class="raw-val">${escapeHTML(pmMissing(a, key))}</span>`;
+  return `${fmt(a[key], 0)}㎍/㎥` + (a[`${key}_from`] ? `<span class="raw-val">${escapeHTML(a[`${key}_from`])} 측정소</span>` : '');
+}
+
 // 실내 미세먼지: 1분 평균(크게) + 순간값(작게) "18㎍/㎥ · 순간 25"
 function pmAvgRaw(i, key){
   if(!has(i[key])) return '-';
@@ -1040,8 +1053,8 @@ function openDetail(type){
     title.textContent = '바깥 공기';
     const a = lastState.air || {};
     body.innerHTML =
-      row('초미세먼지 (PM2.5)', `${fmt(a.pm25, 0)}㎍/㎥`, gradePM25(a.pm25)) +
-      row('미세먼지 (PM10)', `${fmt(a.pm10, 0)}㎍/㎥`, gradePM10(a.pm10)) +
+      row('초미세먼지 (PM2.5)', outdoorPm('pm25'), gradePM25(a.pm25)) +
+      row('미세먼지 (PM10)', outdoorPm('pm10'), gradePM10(a.pm10)) +
       row('오존 (O₃)', `${fmt(a.o3, 4)}ppm`) +
       row('이산화질소 (NO₂)', `${fmt(a.no2, 4)}ppm`) +
       row('측정 시각', a.measured_at || '-');
@@ -1049,11 +1062,10 @@ function openDetail(type){
   else if(type === 'dust'){
     title.textContent = '바깥 · 실내 미세먼지';
     const a = lastState.air || {}, i = lastState.indoor || {};
-    const pm = v => has(v) ? `${fmt(v, 0)}㎍/㎥` : '-';
     body.innerHTML =
-      row('바깥 초미세먼지', pm(a.pm25), gradePM25(a.pm25)) +
+      row('바깥 초미세먼지', outdoorPm('pm25'), gradePM25(a.pm25)) +
       row('실내 초미세먼지', pmAvgRaw(i, 'pm25'), gradePM25(i.pm25)) +
-      row('바깥 미세먼지', pm(a.pm10), gradePM10(a.pm10)) +
+      row('바깥 미세먼지', outdoorPm('pm10'), gradePM10(a.pm10)) +
       row('실내 미세먼지', pmAvgRaw(i, 'pm10'), gradePM10(i.pm10)) +
       `<p class="detail-note">초미세먼지(PM2.5)는 지름 2.5㎛ 이하의 아주 작은 먼지로, 미세먼지(PM10)보다 폐 깊숙이 들어가요.
        등급은 환경부 기준이에요. 실내가 바깥보다 확실히 탁하면 창문을 열어 환기해요.</p>${PM_AVG_NOTE}`;
@@ -1068,6 +1080,8 @@ function openDetail(type){
       row('날씨 기준 시각', [w.forecast_at && `${w.forecast_at} 예보`, w.observed_at && `${w.observed_at} 관측`].filter(Boolean).join(' · ') || '-') +
       row('비 소식 발표', r ? `${r.base_at} 발표` : '-') +
       row('미세먼지 측정', a.measured_at ? `${timeOf(a.measured_at)} 측정` : '-') +
+      [['pm25', '초미세먼지'], ['pm10', '미세먼지']].filter(([k]) => a[`${k}_from`]).map(([k, name]) =>
+        row(`${name} 대신 쓴 값`, `${escapeHTML(a[`${k}_from`])} 측정소 · ${timeOf(a[`${k}_at`])} 측정`)).join('') +
       row('마지막 업데이트', lastState.outdoor_updated_at ? timeOf(lastState.outdoor_updated_at) : '-') +
       `<p class="detail-note">바깥 정보는 10분마다 새로 받아요. 기상청과 에어코리아는 보통 1시간마다 값을 발표해요.</p>`;
   }
@@ -1437,6 +1451,7 @@ const RULE_TEXT = {
   outdoor_bad:  '바깥 미세먼지가 나빠서 닫았어요',
   outdoor_vbad: '바깥 미세먼지가 심해서 닫았어요',
   no_data:      '날씨 정보를 못 받아서 안전하게 닫았어요',
+  no_air:       '바깥 미세먼지 정보를 받지 못해서 닫았어요',
   idle:         '지금은 환기할 필요가 없어서 닫아 뒀어요',
 };
 // 환기 중: 왜 열었는지 (정기 환기 / 센서가 필요하다고 판단)
@@ -2000,7 +2015,7 @@ const SUMMARY_KEYS = ['co2', 'pm25', 'pm10'];
 let summaryDay = 'today';
 
 const VENT_KIND = { schedule:'정기 환기', co2:'실내 CO₂ 높음', indoor_pm:'실내 공기 탁함', manual:'직접 열기', auto:'자동 환기' };
-const CLOSED_BY = { rain:'비로 일찍 닫힘', wind:'강풍으로 일찍 닫힘', outdoor:'바깥 공기가 나빠져 닫힘', early:'충분히 환기돼 일찍 닫힘' };
+const CLOSED_BY = { no_air:'바깥 미세먼지 정보가 없어 닫힘', rain:'비로 일찍 닫힘', wind:'강풍으로 일찍 닫힘', outdoor:'바깥 공기가 나빠져 닫힘', early:'충분히 환기돼 일찍 닫힘' };
 const SHORT_NAME = { co2:'CO₂', pm25:'초미세먼지', pm10:'미세먼지' };
 
 function switchSummaryDay(btn){

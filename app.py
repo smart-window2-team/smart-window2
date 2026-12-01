@@ -28,7 +28,7 @@ from config import (
     VENT_CYCLE_OPEN_SECONDS,
     VENT_CYCLE_CLOSE_SECONDS,
 )
-from external import get_air_quality, get_kma_weather, get_location, get_nearest_station, get_rain_outlook
+from external import get_kma_weather, get_location, get_nearest_station, get_outdoor_air, get_rain_outlook
 import db   # ★ 기록·설정 저장 (MySQL)
 
 app = FastAPI(title="스마트 창문 서버", version="2.0.0")
@@ -376,7 +376,7 @@ def decide_window(weather, air, indoor=None, ctx=None):
     """바깥 날씨·대기질 + 실내 센서 + 지금 상황(ctx)으로 open/closed 판단
     순서: ① 안전(비·강풍·바깥 매우나쁨) → ② 일정(정기 환기) → ③ 센서(환기가 필요할 때)
     rule: 어떤 규칙으로 결정됐는지 (대시보드 '판단 근거'·'쉬운 말' 이유 표시용)
-      no_data / rain / wind / outdoor_vbad / outdoor_bad : 닫힘
+      no_data / no_air / rain / wind / outdoor_vbad / outdoor_bad : 닫힘
       vent(30분) / vent_short(10분) : 시간을 정해 열림.  trigger: schedule / co2 / indoor_pm
       vent_rest : 환기 후 쉬는 중이라 닫힘 / idle : 환기할 필요가 없어 닫힘
     start: 새로 환기를 시작함 / ended: 진행 중이던 환기를 끝냄 (time / early / outdoor)"""
@@ -403,6 +403,8 @@ def decide_window(weather, air, indoor=None, ctx=None):
         return closed("rain", "빗물 센서 비 감지 → 닫힘")
     if wind >= WIND_CLOSE or (ctx.get("wind_hold") and wind >= WIND_REOPEN):
         return closed("wind", f"강풍({wind}m/s) → 닫힘")
+    if level is None:                                 # 응답은 왔지만 PM10·PM2.5 값이 둘 다 없음 → 바깥이 깨끗한지 모름
+        return closed("no_air", "미세먼지 정보 없음(PM10·PM2.5) → 닫힘")
 
     # ── 환기 중: 계속 열어 둘지, 끝낼지 ──
     if vent:
@@ -500,10 +502,19 @@ def explain_window(weather, air, indoor, decision, ctx=None):
     # 3) 바깥 대기질
     pm10, pm25 = air.get("pm10"), air.get("pm25")
     level = outdoor_level(air)
-    if level is None:
+
+    def pm_text(key, name):
+        value, other = air.get(key), air.get(f"{key}_from")
+        if value is None:
+            return f"{name} {air.get(f'{key}_flag') or '값 없음'}"
+        return f"{name} {num(value)}" + (f"({other} 측정소)" if other else "")
+
+    detail = f"{pm_text('pm25', 'PM2.5')} · {pm_text('pm10', 'PM10')}"
+    if not air:
         add("outdoor", "none", "바깥 대기질 정보가 없어요", "")
+    elif level is None:
+        add("outdoor", "close", "바깥 미세먼지 정보를 받지 못했어요", detail, rule == "no_air")
     else:
-        detail = f"PM2.5 {num(pm25) if pm25 is not None else '-'} · PM10 {num(pm10) if pm10 is not None else '-'}"
         if level == "vbad":
             add("outdoor", "close", "바깥 공기가 매우 나빠요", detail, rule == "outdoor_vbad" or short)
         elif level == "bad":
@@ -622,7 +633,7 @@ def refresh_outdoor():
     # 기상청과 에어코리아를 동시에 조회 (공공 API 가 느릴 때가 있어서)
     with ThreadPoolExecutor(max_workers=3) as pool:
         weather_job = pool.submit(get_kma_weather, lat, lon)
-        air_job = pool.submit(get_air_quality, station)
+        air_job = pool.submit(get_outdoor_air, station, lat, lon)   # 빠진 미세먼지 값은 가까운 측정소로 채움
         rain_job = pool.submit(get_rain_outlook, lat, lon)      # 비 소식 (발표가 바뀔 때만 실제로 조회)
         weather, air, rain = weather_job.result(), air_job.result(), rain_job.result()
 
@@ -688,7 +699,8 @@ def refresh_after_location(token):
 
 
 SKIP_WHY = {"rain": "비·눈이 와서", "wind": "바람이 강해서",
-            "outdoor_vbad": "바깥 공기가 매우 나빠서", "no_data": "날씨 정보를 못 받아서"}
+            "outdoor_vbad": "바깥 공기가 매우 나빠서", "no_data": "날씨 정보를 못 받아서",
+             "no_air": "바깥 미세먼지 정보를 못 받아서"}
 
 
 def update_schedule(now_dt):
@@ -1234,9 +1246,9 @@ def open_kind(reason):
 
 
 def close_kind(reason):
-    """창문이 닫힌 이유 → rain / wind / outdoor / early / time / manual / timer / None"""
+    """창문이 닫힌 이유 → no_air / rain / wind / outdoor / early / time / manual / timer / None"""
     reason = reason or ""
-    for word, kind in (("강수", "rain"), ("빗물", "rain"), ("강풍", "wind"), ("대기질", "outdoor"), ("바깥", "outdoor"),
+    for word, kind in (("정보 없음", "no_air"), ("강수", "rain"), ("빗물", "rain"), ("강풍", "wind"), ("대기질", "outdoor"), ("바깥", "outdoor"),
                        ("충분히", "early"), ("환기 끝", "time"), ("직접", "manual"), ("타이머", "timer")):
         if word in reason:
             return kind

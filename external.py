@@ -51,8 +51,16 @@ def _latlon_to_tm(lat, lon):
     return int(tm_x), int(tm_y)
 
 
-def get_nearest_station(lat, lon):
-    """가장 가까운 대기질 측정소"""
+_nearby_cache = {}                 # (lat, lon) → 가까운 측정소 목록 (값이 빠질 때마다 다시 묻지 않게)
+AIR_FALLBACK_KM = 15               # 빠진 값을 대신 가져올 측정소의 최대 거리
+AIR_FALLBACK_HOURS = 3             # 대신 쓸 값은 이 시간 안에 측정한 것만
+
+
+def get_nearby_stations(lat, lon):
+    """가까운 대기질 측정소 목록 [(이름, 거리 km)], 가까운 순. 실패하면 빈 목록"""
+    key = (lat, lon)
+    if key in _nearby_cache:
+        return _nearby_cache[key]
     try:
         tm_x, tm_y = _latlon_to_tm(lat, lon)
         url = "http://apis.data.go.kr/B552584/MsrstnInfoInqireSvc/getNearbyMsrstnList"
@@ -64,14 +72,56 @@ def get_nearest_station(lat, lon):
             "ver": "1.1",
         }
         items = _get_json(url, params)["response"]["body"]["items"]
-        return items[0]["stationName"] if items else None
+        stations = [(i["stationName"], _safe_float(i.get("tm"))) for i in items]
+        if stations:
+            _nearby_cache.clear()                         # 지난 위치 것은 버림
+            _nearby_cache[key] = stations
+        return stations
     except Exception as exc:
         print(f"[AirKorea] 측정소 조회 실패: {exc}")
-        return None
+        return []
 
 
-def get_air_quality(station_name):
-    """측정소의 대기질 데이터"""
+def get_nearest_station(lat, lon):
+    """가장 가까운 대기질 측정소"""
+    stations = get_nearby_stations(lat, lon)
+    return stations[0][0] if stations else None
+
+
+def _measured_recently(text):
+    """측정 시각("2026-12-01 15:00", 자정은 "24:00")이 최근 AIR_FALLBACK_HOURS 안인지"""
+    try:
+        day, hhmm = text.split(" ")
+        at = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=KST) + timedelta(hours=int(hhmm.split(":")[0]))
+    except (AttributeError, ValueError):
+        return False
+    return datetime.now(KST) - at <= timedelta(hours=AIR_FALLBACK_HOURS)
+
+
+def get_outdoor_air(station_name, lat, lon):
+    """측정소의 대기질. 미세먼지 값이 빠졌으면(통신장애·점검 등) 빠진 값만 가까운 다른 측정소에서 채움
+    채운 값에는 어느 측정소 값인지(pm10_from / pm25_from)와 측정 시각(pm10_at / pm25_at)을 함께 남김"""
+    air = get_air_quality(station_name)
+    missing = [k for k in ("pm10", "pm25") if air and air[k] is None]
+    if not missing:
+        return air
+    for name, km in get_nearby_stations(lat, lon):
+        if name == station_name or km is None or km > AIR_FALLBACK_KM:
+            continue
+        other = get_air_quality(name, retries=1)          # 보조 조회라 오래 기다리지 않음
+        if not other or not _measured_recently(other["measured_at"]):
+            continue
+        for k in [k for k in missing if other[k] is not None]:
+            air[k], air[f"{k}_from"], air[f"{k}_at"] = other[k], name, other["measured_at"]
+            missing.remove(k)
+            print(f"[AirKorea] {station_name} {k} 없음({air[f'{k}_flag'] or '이유 모름'}) → {name} 값 사용")
+        if not missing:
+            break
+    return air
+
+
+def get_air_quality(station_name, retries=3):
+    """측정소의 대기질 데이터 (값이 없으면 None, 그 이유는 pm10_flag / pm25_flag: 통신장애, 점검및교정 등)"""
     if not station_name:
         return None
     try:
@@ -85,12 +135,14 @@ def get_air_quality(station_name):
             "dataTerm": "DAILY",
             "ver": "1.5",
         }
-        item = _get_json(url, params)["response"]["body"]["items"][0]
+        item = _get_json(url, params, retries=retries)["response"]["body"]["items"][0]
         return {
             "station": station_name,
             "measured_at": item.get("dataTime"),
             "pm10": _safe_float(item.get("pm10Value")),
             "pm25": _safe_float(item.get("pm25Value")),
+            "pm10_flag": item.get("pm10Flag"),
+            "pm25_flag": item.get("pm25Flag"),
             "o3": _safe_float(item.get("o3Value")),
             "no2": _safe_float(item.get("no2Value")),
         }
