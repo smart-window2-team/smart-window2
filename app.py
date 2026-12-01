@@ -119,7 +119,7 @@ state = {
     "rain_dry_since": None,      # 비로 판단한 뒤 마르기 시작한 시각 (ISO)
     "rain_fault": False,         # 값이 0 에 붙어 있음 → 센서 선이 빠진 것으로 보고 판단에 안 씀
     # ── 시연 모드 ──
-    "demo": None,                # 켜져 있으면 {"values", "preset", "until", "saved"}. 저장하지 않으므로 재시작하면 꺼짐
+    "demo": None,                # 켜져 있으면 {"values", "preset", "until", "saved", "paused"}. 저장하지 않으므로 재시작하면 꺼짐
     # ── 바깥 값 받기 ──
     "refreshing": False,         # 위치를 바꿔서 새 위치의 값을 받는 중
     "rain_outlook": None,        # 앞으로 48시간 비 소식 (단기예보, 화면 표시용)
@@ -911,7 +911,10 @@ def apply_auto_decision(weather, air, indoor, quiet=False):
 
     # 자동 판단은 상태가 바뀔 때만 기록 (같은 기록이 계속 쌓이지 않게)
     if prev_status != decision["window_status"]:
-        add_event("window", (DEMO_TAG if demo else "") + decision["reason"], "auto", decision["window_status"])
+        reason = decision["reason"]
+        if decision["window_status"] == "open" and not starting:      # 새로 시작한 게 아닌데 열림 = 시연 뒤 이어서 환기
+            reason = f"{RESUME_WHY.get(decision['trigger'], '환기')} → 시연 뒤 이어서 환기"
+        add_event("window", (DEMO_TAG if demo else "") + reason, "auto", decision["window_status"])
     return decision
 
 
@@ -939,6 +942,31 @@ def recheck_auto():
         apply_auto_decision(weather, air, indoor, quiet=True)
 
 
+RESUME_WHY = {"schedule": "정기 환기", "co2": "CO₂ 높음", "indoor_pm": "실내 미세먼지 높음"}
+
+
+def _pause_vent(now_dt):
+    """하던 실제 환기를 멈출 때 남길 정보 (state_lock 을 잡은 채로 호출). 환기 중이 아니면 None
+    elapsed: 지금까지 환기한 시간, left: 남은 시간 (초)"""
+    if state["mode"] != "auto" or state["window_status"] != "open" or not state["vent_end_at"]:
+        return None
+    left = (datetime.fromisoformat(state["vent_end_at"]) - now_dt).total_seconds()
+    if left <= 0:
+        return None
+    started = datetime.fromisoformat(state["vent_started_at"]) if state["vent_started_at"] else now_dt
+    return {"elapsed": (now_dt - started).total_seconds(), "left": left,
+            "trigger": state["vent_trigger"], "short": state["vent_short"]}
+
+
+def _resume_vent(paused, now_dt):
+    """멈췄던 실제 환기를 남은 시간만큼 이어서 하게 함 (state_lock 을 잡은 채로 호출)
+    바로 열지는 않고 환기 정보만 되돌림 → 이어지는 판단에서 비·강풍 등을 확인한 뒤 엶"""
+    state["vent_started_at"] = (now_dt - timedelta(seconds=paused["elapsed"])).isoformat()
+    state["vent_end_at"] = (now_dt + timedelta(seconds=paused["left"])).isoformat()
+    state["vent_trigger"] = paused["trigger"]
+    state["vent_short"] = paused["short"]
+
+
 def _close_for_demo_switch():
     """시연을 켜고 끌 때 자동 모드로 열려 있던 환기를 여기서 끊음 (state_lock 을 잡은 채로 호출). 끊었으면 True
     실제 환기와 시연 환기가 한 구간으로 섞이지 않게 하려는 것. 바로 다시 판단하므로 열려 있어야 하면 곧바로 다시 열림"""
@@ -959,21 +987,18 @@ def start_demo(values, preset):
     with state_lock:
         first, was_open = state["demo"] is None, False
         if first:
+            paused = _pause_vent(now_dt)               # 하던 실제 환기는 끝난 게 아니라 잠시 멈춘 것 → 끌 때 이어서 함
             was_open = _close_for_demo_switch()
-            if was_open:                               # 하던 실제 환기는 여기서 끝난 것으로 봄
-                state["last_vent_end"] = now_dt.isoformat()
-                state["vent_end_reason"] = None
-                state["vent_rest_until"] = (now_dt + timedelta(seconds=rest_seconds())).isoformat()
             saved = {k: state[k] for k in DEMO_KEEP}
             state.update(vent_rest_until=None, vent_end_reason=None, wind_hold=False)
         else:
-            saved = state["demo"]["saved"]
-        state["demo"] = {"values": values, "preset": preset, "saved": saved,
+            saved, paused = state["demo"]["saved"], state["demo"]["paused"]
+        state["demo"] = {"values": values, "preset": preset, "saved": saved, "paused": paused,
                          "until": (now_dt + timedelta(seconds=DEMO_SECONDS)).isoformat()}
         state["last_rule"] = None
         state["updated_at"] = now_str()
     if was_open:
-        add_event("window", "시연 모드 시작 → 닫힘", "auto", "closed")
+        add_event("window", "시연 모드 시작 → 잠시 멈춤" if paused else "시연 모드 시작 → 닫힘", "auto", "closed")
     if first:
         add_event("demo", "시연 모드 켜짐", "manual")
     print(f"[DEMO {now_str()}] {'켜짐' if first else '값 변경'}: {values}")
@@ -982,13 +1007,16 @@ def start_demo(values, preset):
 
 @one_at_a_time
 def end_demo(reason="시연 모드 꺼짐", source="manual"):
-    """시연 모드 끄기: 시연 전 운영 정보를 되돌리고 실제 값으로 다시 판단. 켜져 있었으면 True"""
+    """시연 모드 끄기: 시연 전 운영 정보를 되돌리고, 하던 실제 환기가 있었으면 남은 시간만큼 이어서 함
+    그다음 실제 값으로 바로 다시 판단. 켜져 있었으면 True"""
     with state_lock:
         demo = state["demo"]
         if demo is None:
             return False
         was_open = _close_for_demo_switch()
         state.update(demo["saved"])
+        if demo["paused"] and state["mode"] == "auto":
+            _resume_vent(demo["paused"], datetime.now(KST))
         state["demo"] = None
     if was_open:
         add_event("window", DEMO_TAG + "시연 모드 종료 → 닫힘", "auto", "closed")
@@ -1228,6 +1256,8 @@ async def set_mode(req: ModeRequest):
         changed = state["mode"] != req.mode
         state["mode"] = req.mode
         clear_vent()                     # ★ 자동 환기 진행 중이었다면 취소
+        if state["demo"]:                # 시연 때문에 멈춰 둔 실제 환기도 취소
+            state["demo"] = {**state["demo"], "paused": None}
         state["slot_pending"] = None
         state["updated_at"] = now_str()
 
