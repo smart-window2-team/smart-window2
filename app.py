@@ -6,6 +6,7 @@ from fastapi.staticfiles import StaticFiles
 import functools
 import hashlib
 import json
+import math
 import os
 import threading
 from collections import deque
@@ -23,6 +24,8 @@ from datetime import datetime, timezone, timedelta
 
 from config import (
     AUTO_INTERVAL_SECONDS,
+    CO2_VALID_MAX,
+    CO2_VALID_MIN,
     DEMO_MODE,                  # ★ 시연 모드 사용 허용
     LOG_FILE,
     INDOOR_LOG_FILE,   # ★ 추가
@@ -83,6 +86,9 @@ state = {
     "weather": None,
     "air": None,
     "indoor": None,
+    "co2_high_since": None,      # CO₂ 가 CO2_URGENT 이상으로 계속된 시작 시각 (ISO)
+    "co2_high_for": 0,           # 그때부터 '마지막으로 받은 높은 값'까지 이어진 시간(초). 값이 끊기면 늘어나지 않음
+    "co2_invalid_at": None,      # 말이 안 되는 CO₂ 값을 마지막으로 받은 시각 (ISO)
     "station": None,
     "lat": None,
     "lon": None,
@@ -134,11 +140,14 @@ WIND_REOPEN = 4.0                 # 강풍으로 닫은 뒤에는 이 아래로 
 CO2_VENT = 1000                   # 이상이면 환기 필요
 CO2_URGENT = 2000                 # 이상이면 바깥이 매우나빠도 짧게 환기
 CO2_CLEAR = 700                   # 미만이면 충분히 환기됨 → 일찍 닫기
+URGENT_CONFIRM_SECONDS = 30       # CO2_URGENT 이상이 이 시간 동안 계속되고 (순간적으로 튄 값 거르기)
+URGENT_REST_SECONDS = 5 * 60      #   닫힌 지 이만큼 지났으면, 바깥이 좋음·보통일 때 쉬는 중에도 다시 엶
 PM10_BAD, PM25_BAD = 80, 35       # 초과면 바깥 '나쁨' (환경부 예보 등급)
 PM10_VBAD, PM25_VBAD = 150, 75    # 초과면 바깥 '매우나쁨'
 INDOOR_PM_GAP = 5                 # 실내 미세먼지가 바깥보다 이만큼 이상 높고
 INDOOR_PM_MIN = {"pm25": 15, "pm10": 30}   # 이 값 이상일 때만 '실내가 더 탁함' (둘 다 깨끗한데 여는 것 방지)
 INDOOR_STALE_SECONDS = 300        # 센서값이 이보다 오래됐으면 판단에 쓰지 않음 (라즈베리파이 꺼짐)
+SENSOR_FIELD_STALE_SECONDS = 30   # 항목별(CO₂, 미세먼지 등)로 이보다 오래 새 값이 없으면 그 항목만 쓰지 않음
 # 빗물 센서 (SZH-SSBH-022 + MCP3008, 0.0 = 물에 덮임 ~ 1.0 = 완전 건조)
 RAIN_WET_BELOW = 0.55             # 이 미만이면 '젖음' (0.55~0.79 보슬비·한두 방울은 무시)
 RAIN_DRY_FROM = 0.80              # 이 이상이면 '마름' (이슬·습기 포함)
@@ -202,6 +211,8 @@ def smooth_pm(received, now_dt):
     raw = {k: received[k] for k in ("pm25", "pm10") if k in received}
     if not raw:
         return {}
+    if pm_samples and (now_dt - pm_samples[-1][0]).total_seconds() > SENSOR_FIELD_STALE_SECONDS:
+        pm_samples.clear()                             # 끊겼다가 다시 옴 → 끊기기 전 값을 평균에 섞지 않음
     pm_samples.append((now_dt, raw))
     while pm_samples and (now_dt - pm_samples[0][0]).total_seconds() > PM_AVG_SECONDS:
         pm_samples.popleft()
@@ -279,15 +290,43 @@ def rain_sensor_on(snap, now_dt):
     return bool(snap.get("rain_raining"))
 
 
+def clean_sensor_values(received):
+    """센서값 중 쓸 수 없는 것을 뺌 → (쓸 값, CO₂ 값이 잘못됐는지)
+    CO₂ 가 정상 범위를 벗어나면 같은 센서(SCD30)에서 온 온도·습도도 믿을 수 없으므로 함께 버림"""
+    good = {k: v for k, v in received.items() if not isinstance(v, float) or math.isfinite(v)}
+    bad_co2 = "co2" in received and not CO2_VALID_MIN <= good.get("co2", -1) <= CO2_VALID_MAX
+    if bad_co2:
+        good = {k: v for k, v in good.items() if k not in db.SCD30_FIELDS}
+    return good, bad_co2
+
+
+def stale_fields(indoor, now_dt):
+    """30초 넘게 새 값이 없는 실내 항목 (항목별 수신 시각 *_at 이 없으면 판단하지 않음)"""
+    def old(k):
+        try:
+            at = datetime.strptime(indoor[f"{k}_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (now_dt - at).total_seconds() > SENSOR_FIELD_STALE_SECONDS
+    return [k for k in db.INDOOR_FIELDS if k in indoor and old(k)]
+
+
+def drop_stale(indoor, now_dt):
+    """오래된 항목을 뺀 실내 값 (원본은 그대로)"""
+    drop = set(stale_fields(indoor, now_dt))
+    return {k: v for k, v in indoor.items() if k not in drop and k.removesuffix("_raw") not in drop}
+
+
 def usable_indoor(indoor, now_dt):
-    """판단에 쓸 실내 센서값. 마지막 수신이 오래됐으면(라즈베리파이 꺼짐) 빈 값"""
+    """판단에 쓸 실내 센서값. 마지막 수신이 오래됐으면(라즈베리파이 꺼짐) 빈 값
+    일부 센서만 멈췄으면 30초 넘게 새 값이 없는 항목만 뺌"""
     if not indoor:
         return {}
     try:
         seen = datetime.strptime(indoor["updated_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
     except (KeyError, TypeError, ValueError):
         return indoor
-    return indoor if (now_dt - seen).total_seconds() <= INDOOR_STALE_SECONDS else {}
+    return drop_stale(indoor, now_dt) if (now_dt - seen).total_seconds() <= INDOOR_STALE_SECONDS else {}
 
 
 def vent_seconds(short):
@@ -406,8 +445,12 @@ def judge_context(snap, now_dt, slot_due):
         vent = {"started": parse(snap.get("vent_started_at")) or now_dt, "end": end,
                 "trigger": snap.get("vent_trigger") or "schedule", "short": bool(snap.get("vent_short"))}
     slot = current_slot(now_dt)
+    last_end = parse(snap.get("last_vent_end"))
+    closed_long = bool(last_end) and (now_dt - last_end).total_seconds() >= URGENT_REST_SECONDS
     return {
         "now": now_dt, "vent": vent,
+        # 쉬는 중에도 열 수 있는 상태: CO₂ 매우 높음이 30초 계속 + 닫힌 지 5분 지남 (환기 주기 테스트에서는 쓰지 않음)
+        "urgent_ready": not VENT_CYCLE_TEST and closed_long and snap.get("co2_high_for", 0) >= URGENT_CONFIRM_SECONDS,
         "resting": bool(rest and now_dt < rest),
         "rest_left": max(0, round((rest - now_dt).total_seconds())) if rest else 0,
         "wind_hold": bool(snap.get("wind_hold")),
@@ -469,8 +512,9 @@ def decide_window(weather, air, indoor=None, ctx=None):
         return {"window_status": "open", "rule": "vent_short" if vent["short"] else "vent",
                 "trigger": vent["trigger"], "reason": "환기 중"}
 
-    # ── 환기 후 쉬는 중: 다시 열지 않음 ──
-    if ctx.get("resting"):
+    # ── 환기 후 쉬는 중: 다시 열지 않음 (CO₂ 매우 높음이 계속되고 바깥이 좋음·보통이면 예외) ──
+    urgent = ctx.get("urgent_ready") and co2 is not None and co2 >= CO2_URGENT and level == "ok"
+    if ctx.get("resting") and not urgent:
         return closed("vent_rest", "환기 후 쉬는 시간 → 닫힘")
 
     # ── 닫혀 있음: 환기를 시작할지 ──
@@ -608,7 +652,8 @@ def explain_window(weather, air, indoor, decision, ctx=None):
 
     # 7) 환기 후 쉬는 시간
     if ctx.get("resting"):
-        add("rest", "warn", "환기 후 쉬는 중이에요", f"{dur_text(ctx.get('rest_left', 0))} 남음", rule == "vent_rest")
+        early = " · CO₂ 매우 높음이 계속되면 일찍 열어요" if not VENT_CYCLE_TEST and level == "ok" and (co2 or 0) >= CO2_URGENT else ""
+        add("rest", "warn", "환기 후 쉬는 중이에요", f"{dur_text(ctx.get('rest_left', 0))} 남음{early}", rule == "vent_rest")
 
     return checks
 
@@ -839,6 +884,7 @@ def apply_auto_decision(weather, air, indoor, quiet=False):
                 state["vent_end_at"] = (now_dt + timedelta(seconds=seconds)).isoformat()
                 state["vent_trigger"] = decision["trigger"]
                 state["vent_short"] = decision["short"]
+                state["vent_rest_until"] = None        # 쉬는 중에 일찍 연 경우: 남은 쉬는 시간을 없앰
                 slot = current_slot(now_dt)
                 if slot:                               # 정기 시간대에 한 환기는 그 회차를 한 것으로 침
                     state["slot_done"] = slot_key(slot)
@@ -1105,6 +1151,22 @@ async def get_status():
     snap["weather"], snap["air"] = demo_outdoor(snap["weather"], snap["air"], demo)   # 시연 중이면 화면도 시연 값으로
     indoor_now = usable_indoor(snap["indoor"], now_dt)
     ctx = judge_context(snap, now_dt, slot_due_now(snap, now_dt))
+    stopped = set()                                                              # 새 값이 안 오는 실내 항목 (화면 안내용)
+    if snap["indoor"]:
+        stopped = set(stale_fields(snap["indoor"], now_dt))
+        seen = datetime.strptime(snap["indoor"]["updated_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+        if (now_dt - seen).total_seconds() > SENSOR_FIELD_STALE_SECONDS:
+            stopped = set()                            # 전체가 끊김 → 화면이 '연결 끊김 · 마지막 값'으로 보여 줌
+        else:
+            snap["indoor"] = drop_stale(snap["indoor"], now_dt)
+    invalid_at = snap.pop("co2_invalid_at")
+    for k in ("co2_high_since", "co2_high_for"):
+        snap.pop(k)
+    bad_co2 = invalid_at and (now_dt - datetime.fromisoformat(invalid_at)).total_seconds() <= SENSOR_FIELD_STALE_SECONDS
+    snap["sensor_problems"] = {
+        "co2": "invalid" if bad_co2 else "missing" if "co2" in stopped else None,
+        "pm": "missing" if stopped & {"pm25", "pm10"} else None,
+    }
     live = decide_window(snap["weather"], snap["air"], indoor_now, ctx)
     snap["checks"] = explain_window(snap["weather"], snap["air"], indoor_now, live, ctx)
     snap["suggested_status"] = live["window_status"]
@@ -1294,6 +1356,14 @@ async def set_onboarding(req: OnboardingRequest):
 async def receive_sensors(data: SensorData):
     received = {k: v for k, v in data.model_dump().items() if v is not None}
     seen_device(received.pop("device", None))
+    sent_something = bool(received)
+    raw_co2 = received.get("co2")
+    received, bad_co2 = clean_sensor_values(received)
+    if bad_co2:
+        with state_lock:
+            state["co2_invalid_at"] = datetime.now(KST).isoformat()
+            state.update(co2_high_since=None, co2_high_for=0)
+        print(f"[SENSOR {now_str()}] ⚠ 잘못된 CO₂ 값({raw_co2}) → CO₂·온도·습도를 쓰지 않음")
     rain = received.pop("rain_sensor", None)           # 빗물 센서는 실내 값과 따로 다룸
     alias = received.pop("rain", None)
     rain = normalize_rain(rain if rain is not None else alias)
@@ -1312,15 +1382,29 @@ async def receive_sensors(data: SensorData):
             return {"ok": True, "received": {"rain_sensor": rain}}
 
     if not received:
+        if sent_something:         # 보낸 값이 모두 잘못됨 → 저장하지 않고 받은 것만 알림
+            return {"ok": True, "received": {}}
         raise HTTPException(400, "보낸 데이터가 비어있음")
 
     with state_lock:
-        current = state.get("indoor") or {}
+        now_dt = datetime.now(KST)
+        stamp = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        current = dict(state.get("indoor") or {})
+        if "co2" in received:
+            restarted = "co2" not in current or "co2" in stale_fields(current, now_dt)   # 값이 끊겼다 오면 처음부터 셈
+            if received["co2"] < CO2_URGENT:
+                state.update(co2_high_since=None, co2_high_for=0)
+            else:
+                if restarted or not state["co2_high_since"]:
+                    state["co2_high_since"] = now_dt.isoformat()
+                state["co2_high_for"] = (now_dt - datetime.fromisoformat(state["co2_high_since"])).total_seconds()
+            state["co2_invalid_at"] = None
         current.update(received)
-        current.update(smooth_pm(received, datetime.now(KST)))   # 미세먼지는 1분 평균 (순간값은 *_raw)
-        current["updated_at"] = now_str()
+        current.update(smooth_pm(received, now_dt))   # 미세먼지는 1분 평균 (순간값은 *_raw)
+        current.update({f"{k}_at": stamp for k in received})     # 항목별 수신 시각
+        current["updated_at"] = stamp
         state["indoor"] = current
-        snapshot = dict(current)
+        snapshot = drop_stale(current, now_dt)        # 멈춘 센서의 예전 값은 기록하지 않음
 
     print(f"[SENSOR {now_str()}] {received}")
     save_indoor_log(snapshot)   # ← 매번 호출되지만 내부에서 1분 체크

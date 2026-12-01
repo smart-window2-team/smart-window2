@@ -944,6 +944,11 @@ function airVerdict(s, indoorOk){
       return { tone:'warn', icon:'dust', title:'실내가 바깥보다 탁해요',
                sub: venting ? '지금 창문을 열어 환기하고 있어요' : '바깥 공기가 더 깨끗해서 환기하기 좋아요' };
     }
+    const unknown = [!has(i.co2) && 'CO₂', !has(i.pm25) && !has(i.pm10) && '미세먼지'].filter(Boolean);
+    if(unknown.length){      // 모르는 값이 있으면 '모두 괜찮아요'라고 하지 않음
+      return { tone:'warn', icon:'alert', title:'실내 값을 확인하지 못했어요',
+               sub: `실내 ${unknown.join('·')} 값을 받지 못하고 있어요 · 센서를 확인해 주세요` };
+    }
     return { tone:'ok', icon:'check', title:'실내외 공기 모두 괜찮아요',
              sub: venting ? '지금 창문을 열어 환기하고 있어요'
                : `지금은 환기할 필요가 없어요${s.next_vent_at ? ` · 다음 정기 환기 ${s.next_vent_at}` : ''}` };
@@ -964,11 +969,17 @@ function setCompareRow(id, v, emptyText, stale){
 function compareNote(o, i, indoorState){
   if(!has(o)) return '바깥 초미세먼지 값이 없어서 비교할 수 없어요';
   if(indoorState === 'none') return '실내 센서가 연결되면 바깥과 비교해 드려요';
-  if(!has(i)) return '실내 초미세먼지 값이 아직 없어요';
+  if(!has(i)) return '실내 초미세먼지 값을 받지 못하고 있어요';
   if(indoorState === 'stale') return '실내 값은 연결이 끊기기 전 마지막 값이에요';
   const diff = i - o;
   if(Math.abs(diff) < 3) return '실내와 바깥이 비슷해요';
   return diff < 0 ? '실내가 바깥보다 깨끗해요' : '실내가 바깥보다 탁해요';
+}
+
+// CO₂ 센서 문제: 잘못된 값(0 등)을 보냄 / 30초 넘게 새 값이 없음
+function co2ProblemText(s){
+  const p = (s.sensor_problems || {}).co2;
+  return p === 'invalid' ? 'CO₂ 센서를 확인해 주세요' : p === 'missing' ? 'CO₂ 값이 안 오고 있어요' : '';
 }
 
 function renderAir(s, conn){
@@ -986,15 +997,16 @@ function renderAir(s, conn){
 
   // ② 바깥 · 실내 비교
   setCompareRow('cmpOut', s.refreshing ? null : a.pm25, s.refreshing ? '불러오는 중' : s.air ? pmMissing(a, 'pm25') : '-');
-  setCompareRow('cmpIn', hasIndoor ? i.pm25 : null, '센서 연결 대기 중', stale);
+  setCompareRow('cmpIn', hasIndoor ? i.pm25 : null, hasIndoor ? '새 값 없음' : '센서 연결 대기 중', stale);
   $('cmpNote').textContent = s.refreshing ? '새 위치 정보를 불러오는 중…'
     : compareNote(a.pm25, i.pm25, !hasIndoor ? 'none' : stale ? 'stale' : 'ok');
 
   // ③ 실내 센서: 이산화탄소(등급 함께)·온도·습도
   const num = (v, d, unit) => has(v) ? `${fmt(v, d)}<span class="unit">${unit}</span>` : '—';
   $('indoorCard').classList.toggle('stale', stale);
-  $('indoorState').textContent = !hasIndoor ? '센서 연결 대기 중' : stale ? '연결 끊김 · 마지막 값' : '';
-  $('indoorState').classList.toggle('warn', stale);
+  const co2Problem = stale ? '' : co2ProblemText(s);
+  $('indoorState').textContent = co2Problem || (!hasIndoor ? '센서 연결 대기 중' : stale ? '연결 끊김 · 마지막 값' : '');
+  $('indoorState').classList.toggle('warn', stale || !!co2Problem);
   $('sv_co2').innerHTML = num(i.co2, 0, 'ppm');
   const g = gradeCO2(i.co2);
   $('ss_co2').innerHTML = has(i.co2) ? `<span class="grade-text ${g}">${gradeLabel[g]}</span>` : '';
@@ -1176,10 +1188,13 @@ function receivedNote(type){
   const parts = [];
   let warn = serverDown;
   const at = type === 'dust' ? i.pm_at : type === 'indoor' ? i.updated_at : null;
-  if(at){
-    parts.push(`실내 ${clock(at)}에 받은 값`);
-    if(isLate(at)){ parts.push('새 값이 안 오고 있어요'); warn = true; }
-    else if(type === 'indoor' && i.pm_at && isLate(i.pm_at)){ parts.push(`미세먼지는 ${clock(i.pm_at)} 값`); warn = true; }
+  if(at && isLate(at)){
+    parts.push(`${type === 'dust' ? '실내 미세먼지는' : '실내 값은'} ${clock(at)} 이후 새로 오지 않았어요`);
+    warn = true;
+  } else {
+    if(at) parts.push(`실내 ${clock(at)}에 받은 값`);
+    if(type === 'indoor' && i.pm_at && isLate(i.pm_at)){ parts.push(`미세먼지는 ${clock(i.pm_at)} 이후 새로 오지 않았어요`); warn = true; }
+    if(type === 'indoor' && co2ProblemText(s)){ parts.push(co2ProblemText(s)); warn = true; }
   }
   if(['dust', 'air', 'weather'].includes(type) && s.outdoor_updated_at && !(s.demo || {}).active){
     parts.push(`바깥 ${timeOf(s.outdoor_updated_at)}에 확인한 값`);

@@ -11,11 +11,12 @@ import json
 import os
 from datetime import datetime, timedelta
 
-from sqlalchemy import DateTime, Float, Integer, String, Text, create_engine, delete, func, select
+from sqlalchemy import DateTime, Float, Integer, String, Text, case, create_engine, delete, func, or_, select
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from config import (
+    CO2_VALID_MAX, CO2_VALID_MIN,
     DATABASE_URL, DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER,
     INDOOR_KEEP_DAYS, AIR_KEEP_DAYS, EVENT_KEEP_DAYS,
 )
@@ -157,6 +158,14 @@ def add_event(ts, kind, reason, source, window_status=None):
 
 
 # ── 조회 (예전 JSON 방식과 같은 모양으로 돌려줌 → 화면 코드는 그대로) ──────
+# 예전에 저장된 잘못된 CO₂(0 등)는 지우지 않고, 읽을 때만 뺌. 온도·습도도 같은 센서(SCD30)라 함께 뺌
+SCD30_FIELDS = ("co2", "temperature", "humidity")
+
+
+def _scd30_ok(co2):
+    return co2 is None or CO2_VALID_MIN <= co2 <= CO2_VALID_MAX
+
+
 def get_indoor_logs(since, until=None):
     """since 이후(until 이 있으면 그 전까지)의 실내 기록, 시간순. [{"timestamp": "...", "indoor": {...}}]"""
     with Session(engine) as s:
@@ -166,7 +175,8 @@ def get_indoor_logs(since, until=None):
         rows = s.scalars(q.order_by(IndoorLog.ts)).all()
         return [{
             "timestamp": r.ts.strftime(TS_FORMAT),
-            "indoor": {k: getattr(r, k) for k in INDOOR_FIELDS if getattr(r, k) is not None},
+            "indoor": {k: getattr(r, k) for k in INDOOR_FIELDS
+                       if getattr(r, k) is not None and (k not in SCD30_FIELDS or _scd30_ok(r.co2))},
         } for r in rows]
 
 
@@ -209,8 +219,10 @@ def get_day_events(since, until=None):
 
 def get_indoor_avg(start, end):
     """start~end 사이 실내 기록의 평균. 기록이 없으면 None"""
+    valid = or_(IndoorLog.co2.is_(None), IndoorLog.co2.between(CO2_VALID_MIN, CO2_VALID_MAX))
+    column = lambda k: case((valid, getattr(IndoorLog, k))) if k in SCD30_FIELDS else getattr(IndoorLog, k)
     with Session(engine) as s:
-        row = s.execute(select(func.count(), *[func.avg(getattr(IndoorLog, k)) for k in INDOOR_FIELDS])
+        row = s.execute(select(func.count(), *[func.avg(column(k)) for k in INDOOR_FIELDS])
                         .where(IndoorLog.ts >= start, IndoorLog.ts <= end)).one()
         if not row[0]:
             return None

@@ -41,6 +41,10 @@ VENT_CYCLE_TEST = os.getenv("VENT_CYCLE_TEST", "0") == "1"
 VENT_CYCLE_OPEN_SECONDS = int(os.getenv("VENT_CYCLE_OPEN_SECONDS", "60"))
 VENT_CYCLE_CLOSE_SECONDS = int(os.getenv("VENT_CYCLE_CLOSE_SECONDS", "30"))
 
+# ── 실내 CO₂ 정상 범위 (ppm) ──────────────────────────
+# 바깥 공기도 약 420ppm 이라 0 은 나올 수 없음 (SCD30 을 못 읽으면 CO₂·온도·습도가 모두 0 으로 옴). 센서 보정 오차를 생각해 250 부터
+CO2_VALID_MIN, CO2_VALID_MAX = 250, 40000
+
 # ── 시연 모드 (영상 촬영용) ───────────────────────────
 # .env 에 DEMO_MODE=1 을 넣으면 설정 탭에서 바깥 값을 바꿔 시연할 수 있음 (기본은 꺼짐 → 메뉴도 API 도 막힘)
 DEMO_MODE = os.getenv("DEMO_MODE", "0") == "1"
