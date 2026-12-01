@@ -16,7 +16,9 @@
       document.documentElement.dataset.theme = t;
     })();
   </script>
-  <link rel="stylesheet" href="/static/style.css" />
+  <!-- 화면 버전: 서버가 채워 줌. 서버의 버전이 바뀌면 탭이 스스로 새로고침 -->
+  <meta name="page-version" content="__PAGE_VERSION__" />
+  <link rel="stylesheet" href="/static/style.css?v=__PAGE_VERSION__" />
   <!--차트 추가-->
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
   <!-- 네이버 지도 API (본인 키로 교체) -->
@@ -1161,7 +1163,71 @@ function renderDetail(type){
     }
   }
 
-  body.insertAdjacentHTML('afterbegin', demoNote(type));
+  body.insertAdjacentHTML('afterbegin', demoNote(type) + receivedNote(type));
+}
+
+// 자세히 보기 맨 위: 언제 받은 값인지 (숫자가 같아도 갱신 중인지 알 수 있게)
+// 미세먼지는 받은 시각(pm_at)이 따로 있음: CO₂만 새로 와도 실내 수신 시각(updated_at)은 바뀌기 때문
+let serverDown = false;
+function receivedNote(type){
+  const s = lastState, i = s.indoor || {};
+  const clock = ts => ts.split(' ')[1];
+  const isLate = ts => (tsMs(s.server_time) - tsMs(ts)) / 1000 > OFFLINE_AFTER_SEC;
+  const parts = [];
+  let warn = serverDown;
+  const at = type === 'dust' ? i.pm_at : type === 'indoor' ? i.updated_at : null;
+  if(at){
+    parts.push(`실내 ${clock(at)}에 받은 값`);
+    if(isLate(at)){ parts.push('새 값이 안 오고 있어요'); warn = true; }
+    else if(type === 'indoor' && i.pm_at && isLate(i.pm_at)){ parts.push(`미세먼지는 ${clock(i.pm_at)} 값`); warn = true; }
+  }
+  if(['dust', 'air', 'weather'].includes(type) && s.outdoor_updated_at && !(s.demo || {}).active){
+    parts.push(`바깥 ${timeOf(s.outdoor_updated_at)}에 확인한 값`);
+  }
+  if(serverDown) parts.unshift('서버 연결이 끊겨서 마지막 값이에요');
+  return parts.length ? `<p class="received-note${warn ? ' warn' : ''}">${parts.join(' · ')}</p>` : '';
+}
+
+// ════════════════════════════════════════════════════
+// 화면 자동 새로고침: 서버의 화면이 바뀌면 켜 둔 탭도 새 화면을 받음
+// - 저장하는 도중의 화면을 받지 않게 같은 새 버전을 두 번 연속(약 2초) 본 뒤에 함
+// - 처음 설정 중이거나 입력하는 창이 열려 있으면 닫힐 때까지 기다림
+// - 같은 버전으로는 한 번만 함 (예전 화면이 또 와도 계속 새로고침하지 않게)
+// - 보던 탭과 자세히 보기 창은 새로고침한 뒤 다시 보여 줌
+// ════════════════════════════════════════════════════
+const PAGE_VERSION = document.querySelector('meta[name="page-version"]').content;
+let newVersion = null;
+
+function checkPageVersion(version){
+  if(!version || PAGE_VERSION.startsWith('__') || version === PAGE_VERSION){ newVersion = null; return; }
+  if(version !== newVersion){ newVersion = version; return; }
+  const busy = !$('onboard').hidden || document.querySelector('.sheet-backdrop.open:not(#detailSheet)');
+  if(busy) return;
+  try {
+    if(sessionStorage.getItem('reloadedFor') === version) return;
+    sessionStorage.setItem('reloadedFor', version);
+    sessionStorage.setItem('afterReload', JSON.stringify({
+      page: Math.round(pager.scrollLeft / (pager.clientWidth || 1)),
+      detail: $('detailSheet').classList.contains('open') ? detailType : null,
+    }));
+  } catch(e){ return; }      // 저장할 수 없으면 반복을 막을 수 없으므로 새로고침하지 않음
+  location.reload();
+}
+
+// 자동 새로고침 전에 보던 탭과 창으로 돌아가기 (첫 상태를 받은 뒤 한 번)
+let restored = false;
+function restoreAfterReload(){
+  if(restored) return;
+  restored = true;
+  let saved = null;
+  try {
+    saved = JSON.parse(sessionStorage.getItem('afterReload'));
+    sessionStorage.removeItem('afterReload');
+  } catch(e){}
+  if(!saved) return;
+  pager.scrollTo({ left: saved.page * pager.clientWidth, behavior: 'instant' });
+  if(saved.detail && $('onboard').hidden) openDetail(saved.detail);
+  toast('새 화면으로 바꿨어요');
 }
 
 // ════════════════════════════════════════════════════
@@ -1765,7 +1831,10 @@ async function refresh(){
   try {
     const s = await api('/api/status');
     lastState = s;
+    serverDown = false;
+    checkPageVersion(s.page_version);
     maybeOnboard(s);
+    restoreAfterReload();
     renderDemo(s);
     refreshDetail();
     $('setLocation').textContent = s.station ? `${s.station} 측정소` : '설정 안 됨';
@@ -1819,6 +1888,8 @@ async function refresh(){
     $('heroMeta').hidden = false;
     $('conn').dataset.state = 'offline';
     $('connText').textContent = '서버 연결 끊김';
+    serverDown = true;
+    refreshDetail();
   }
 }
 

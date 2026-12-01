@@ -859,6 +859,8 @@ button:focus-visible {
 .stat-sub:empty { display: none; }
 .stat-card.stale .stat-grid { opacity: .45; }
 
+.received-note { margin: 0 0 4px; color: var(--muted); font-size: 0.8rem; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.received-note.warn { color: var(--vbad); font-weight: 600; }
 .raw-val { margin-left: 6px; color: var(--muted); font-size: 0.78rem; font-weight: 500; }
 .detail-note { margin: 14px 0 0; color: var(--muted); font-size: 0.82rem; line-height: 1.6; }
 

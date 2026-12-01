@@ -4,6 +4,7 @@ from typing import Optional
 from fastapi.staticfiles import StaticFiles
 
 import functools
+import hashlib
 import json
 import os
 import threading
@@ -13,7 +14,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from typing import Literal
 
@@ -196,7 +197,8 @@ pm_samples = deque(maxlen=240)     # 최근 실내 미세먼지 순간값 [(시�
 def smooth_pm(received, now_dt):
     """실내 미세먼지 순간값 → 최근 1분 이동 평균 (state_lock 을 잡은 채로 호출)
     값이 올 때마다(5초) 다시 계산하므로 화면은 5초마다 바뀌되 크게 튀지 않음.
-    돌려주는 값: {"pm25": 평균, "pm10": 평균, "pm25_raw": 순간값, "pm10_raw": 순간값} (받은 항목만)"""
+    돌려주는 값: {"pm25": 평균, "pm10": 평균, "pm25_raw": 순간값, "pm10_raw": 순간값} (받은 항목만)
+                 + "pm_at": 미세먼지를 받은 시각 (updated_at 은 CO₂만 와도 바뀌므로 따로 남김)"""
     raw = {k: received[k] for k in ("pm25", "pm10") if k in received}
     if not raw:
         return {}
@@ -208,6 +210,7 @@ def smooth_pm(received, now_dt):
         vals = [s[k] for _, s in pm_samples if k in s]
         out[k] = round(sum(vals) / len(vals), 1)
         out[f"{k}_raw"] = v
+    out["pm_at"] = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     return out
 
 
@@ -1058,12 +1061,35 @@ class SensorData(BaseModel):
 
 # ── 라우트 ─────────────────────────────────────────────────────────────────
 # == async def -> 비동기 함수 ==
+# ── 화면 버전: 켜 둔 탭이 새 화면이 나온 것을 알고 스스로 새로고침하게 ──
+PAGE_FILES = (BASE_DIR / "templates" / "dashboard.html", BASE_DIR / "static" / "style.css")
+_page_cache = {"key": None, "html": "", "version": None}
+
+
+def load_page():
+    """(대시보드 HTML, 화면 버전). 버전은 HTML 과 CSS 내용으로 만들고, 파일이 바뀌었을 때만 다시 읽음
+    HTML 안의 __PAGE_VERSION__ 을 버전으로 바꿔서, 탭이 자기가 어떤 버전인지 알 수 있게 함"""
+    key = tuple((f.stat().st_mtime_ns, f.stat().st_size) for f in PAGE_FILES)
+    if _page_cache["key"] != key:
+        html, css = (f.read_bytes() for f in PAGE_FILES)
+        version = hashlib.sha256(html + css).hexdigest()[:12]
+        _page_cache.update(key=key, version=version, html=html.decode("utf-8").replace("__PAGE_VERSION__", version))
+    return _page_cache["html"], _page_cache["version"]
+
+
+def page_version():
+    """지금 서버에 있는 화면의 버전. 파일을 저장하는 중이라 읽지 못하면 None (탭은 새로고침하지 않음)"""
+    try:
+        return load_page()[1]
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 @app.get("/")
 async def dashboard():
-    path = Path(__file__).parent / "templates" / "dashboard.html"
-    if not path.exists():
+    if not PAGE_FILES[0].exists():
         raise HTTPException(404, "dashboard.html이 없습니다")
-    return FileResponse(path)
+    return HTMLResponse(load_page()[0], headers={"Cache-Control": "no-store"})   # 브라우저가 예전 화면을 다시 쓰지 않게
 
 
 @app.get("/api/status")
@@ -1083,6 +1109,7 @@ async def get_status():
     snap["checks"] = explain_window(snap["weather"], snap["air"], indoor_now, live, ctx)
     snap["suggested_status"] = live["window_status"]
     snap["server_time"] = now_str()
+    snap["page_version"] = page_version()
     # 환기 남은 시간 / 쉬는 시간 남은 시간 (초). 해당 없으면 None
     remain = lambda iso: max(0, round((datetime.fromisoformat(iso) - now_dt).total_seconds())) if iso else None
     snap["vent_remaining"] = remain(snap.get("vent_end_at"))
