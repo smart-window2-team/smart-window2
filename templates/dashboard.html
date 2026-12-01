@@ -114,15 +114,15 @@
           </g>
         </svg>
 
-        <span class="status-chip" id="heroChip">불러오는 중</span>
         <h2 class="hero-title" id="heroTitle">창문 상태를 확인하고 있어요</h2>
         <p class="hero-reason" id="heroReason">잠시만 기다려 주세요</p>
-        <p class="hero-meta" id="heroMeta"></p>
+        <!-- 서버 연결이 끊겼을 때만 -->
+        <p class="hero-meta offline" id="heroMeta" hidden></p>
 
         <!-- 판단 근거는 눌렀을 때만 (시트) -->
         <button class="why-btn" id="whyBtn" onclick="openSheet('checksSheet')" hidden>
-          <span id="whyLabel">왜 열렸나요?</span>
-          <svg class="ic ic-sm"><use href="#i-chevron"/></svg>
+          <span id="whyLabel">판단 근거 보기</span>
+          <svg class="ic ic-sm" aria-hidden="true"><use href="#i-chevron"/></svg>
         </button>
 
         <!-- 정기 환기 시각 (눌러서 변경) -->
@@ -1427,8 +1427,8 @@ function stopCountdown(){
 // 메인 새로고침
 // ════════════════════════════════════════════════════
 const WIN = {
-  open:   { chip:'열림',      title:'창문이 열려 있어요',      why:'왜 열렸나요?' },
-  closed: { chip:'닫힘',      title:'창문이 닫혀 있어요',      why:'왜 닫혔나요?' },
+  open:   { chip:'열림',      title:'창문이 열려 있어요' },
+  closed: { chip:'닫힘',      title:'창문이 닫혀 있어요' },
 };
 
 // 첫 화면에 보여줄 "사람 말" 이유 (서버의 기술적인 사유는 판단 근거 시트에서만)
@@ -1468,8 +1468,10 @@ function friendlyReason(s){
       return has(s.vent_remaining) ? `${text} · ${remainText(s.vent_remaining)} 뒤 닫혀요` : text;
     }
     if(rule === 'vent_rest'){
-      const text = REST_TEXT[s.vent_end_reason] || '환기를 마치고 잠시 쉬는 중이에요';
-      return has(s.vent_rest_remaining) ? `${text} · ${remainText(s.vent_rest_remaining)} 뒤 다시 확인해요` : text;
+      const left = has(s.vent_rest_remaining) ? remainText(s.vent_rest_remaining) : '';
+      const text = REST_TEXT[s.vent_end_reason];
+      if(text) return left ? `${text} · ${left} 뒤 다시 확인해요` : text;
+      return '환기 후 쉬는 중이에요' + (left ? ` · ${left} 남음` : '');
     }
     if(rule === 'idle') return RULE_TEXT.idle + (s.next_vent_at ? ` · 다음 정기 환기 ${s.next_vent_at}` : '');
     if(RULE_TEXT[rule]) return RULE_TEXT[rule];
@@ -1553,13 +1555,14 @@ const CHECK_ICON = { ok:'check', warn:'alert', close:'x', open:'up', none:'minus
 function renderChecks(s){
   const checks = s.checks;
   const win = WIN[s.window_status];
-  $('whyBtn').hidden = !(checks && checks.length && win);
-  if($('whyBtn').hidden) return;
+  const canOpen = !!(checks && checks.length && win);
+  $('whyBtn').hidden = !canOpen;
+  if(!canOpen) return;
 
   const manual = s.mode === 'manual';
   const suggested = WIN[s.suggested_status];
   const differs = suggested && s.suggested_status !== s.window_status;
-  $('whyLabel').textContent = manual ? '자동 모드라면 어떻게 할까요?' : win.why;
+  $('whyLabel').textContent = manual ? '자동 모드의 판단 보기' : '판단 근거 보기';
   $('checksTitle').textContent = manual ? '자동 모드라면 이렇게 판단해요' : '이렇게 판단했어요';
   $('checksMeta').textContent = '날씨·바깥 공기·실내 센서의 지금 값으로 판단한 결과예요';
   $('checksRaw').textContent = s.last_reason ? `서버 기록: ${cleanReason(s.last_reason)}` : '';
@@ -1606,15 +1609,12 @@ async function refresh(){
     // 창문 상태 (첫 화면)
     const win = WIN[s.window_status];
     $('hero').dataset.status = win ? s.window_status : 'loading';
-    $('heroChip').textContent = win ? win.chip : '대기 중';
     $('heroTitle').textContent = win ? win.title : '창문 상태를 확인하고 있어요';
     syncCount('vent', s.vent_remaining);
     syncCount('rest', s.vent_rest_remaining);
     renderHeroReason();
     renderSchedule(s);
-    const modeText = s.mode === 'auto' ? '자동 모드' : '수동 모드';
-    $('heroMeta').textContent = `${modeText} · ${timeOf(s.updated_at)} 기준` + (s.vent_cycle_test ? ' · 환기 주기 테스트 중' : '');
-    $('heroMeta').classList.remove('offline');
+    $('heroMeta').hidden = true;
 
     // 타이머 (조작 패널 안)
     const hadTimer = !$('timerBar').hidden;
@@ -1638,9 +1638,9 @@ async function refresh(){
   } catch(e){
     console.error(e);
     $('heroMeta').textContent = '서버에 연결할 수 없어요 · 다시 시도하는 중';
+    $('heroMeta').hidden = false;
     $('conn').dataset.state = 'offline';
     $('connText').textContent = '서버 연결 끊김';
-    $('heroMeta').classList.add('offline');
   }
 }
 

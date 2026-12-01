@@ -442,7 +442,7 @@ button:focus-visible {
 }
 .hero .win-art { width: 176px; margin-bottom: 24px; }
 
-/* "왜 열렸나요?" → 판단 근거 시트 */
+/* "판단 근거 보기" → 판단 근거 시트 */
 .why-btn {
   display: inline-flex;
   align-items: center;
