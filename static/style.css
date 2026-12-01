@@ -1590,6 +1590,66 @@ body.manual .dock { transform: none; }
 }
 .set-go { color: var(--muted); }
 
+/* ── 시연 모드 ────────────────────────────────────── */
+.demo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 10px;
+  padding: 7px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--normal-bg);
+  color: var(--normal);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+.demo-state { margin: 0 0 12px; color: var(--muted); font-size: 0.9rem; font-weight: 600; }
+.demo-state.on { color: var(--normal); }
+.demo-warn {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--normal-bg);
+  color: var(--normal);
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.demo-presets { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+.demo-presets button {
+  grid-column: span 2;
+  min-height: 46px;
+  padding: 8px 4px;
+  border: 2px solid transparent;
+  border-radius: 14px;
+  background: var(--fill);
+  color: var(--ink);
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+.demo-presets button:nth-child(n+4) { grid-column: span 3; }
+.demo-presets button:disabled { opacity: .5; }
+.demo-presets button.active { border-color: var(--blue); background: var(--blue-soft); color: var(--blue); }
+.demo-form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
+.demo-form label { display: grid; gap: 5px; min-width: 0; color: var(--sub); font-size: 0.82rem; font-weight: 600; }
+.demo-form input, .demo-form select {
+  width: 100%;
+  min-width: 0;
+  height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  font-size: 1rem;                        /* 16px 미만이면 아이폰에서 누를 때 화면이 확대됨 */
+}
+.demo-actions { margin-top: 8px; }
+.demo-actions .btn { padding: 0 6px; font-size: 0.88rem; }
+
 /* ── 기기 목록 ────────────────────────────────────── */
 .device-list { display: grid; gap: 8px; }
 .device-item {

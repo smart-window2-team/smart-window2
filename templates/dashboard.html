@@ -52,6 +52,7 @@
     <symbol id="i-chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3"/><path d="M15 2v3"/><path d="M9 19v3"/><path d="M15 19v3"/><path d="M2 9h3"/><path d="M2 15h3"/><path d="M19 9h3"/><path d="M19 15h3"/></symbol>
     <symbol id="i-locate" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3"/><path d="M12 19v3"/><path d="M2 12h3"/><path d="M19 12h3"/></symbol>
     <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></symbol>
     <symbol id="i-restart" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
     <!-- 스마트 창문 로고 (창문 + 들어오는 바람) -->
     <symbol id="i-logo" viewBox="0 0 64 64"><rect width="64" height="64" rx="18" fill="#3182F6"/><rect x="25" y="13" width="27" height="38" rx="5" fill="#fff" fill-opacity=".18" stroke="#fff" stroke-width="3.5"/><path d="M38.5 13v38" stroke="#fff" stroke-width="3.5"/><path d="M9 26h9a4 4 0 1 0-4-4" fill="none" stroke="#CDE4FF" stroke-width="3.5" stroke-linecap="round"/><path d="M9 34h11" fill="none" stroke="#CDE4FF" stroke-width="3.5" stroke-linecap="round"/><path d="M9 42h7a4 4 0 1 1-4 4" fill="none" stroke="#CDE4FF" stroke-width="3.5" stroke-linecap="round"/></symbol>
@@ -86,6 +87,10 @@
         </button>
       </nav>
     </div>
+    <!-- 시연 모드일 때만: 실제 값과 헷갈리지 않게 모든 탭에 표시 (누르면 시연 시트) -->
+    <button class="demo-bar" id="demoBar" onclick="openDemoSheet()" hidden>
+      <svg class="ic ic-xs" aria-hidden="true"><use href="#i-play"/></svg>시연 모드 · 바깥 값은 시연용이에요
+    </button>
   </header>
 
   <!-- ── 스와이프 페이지 ─────────────────────────── -->
@@ -330,6 +335,13 @@
             <span class="set-value" id="setTheme">-</span>
             <svg class="ic ic-sm set-go"><use href="#i-chevron"/></svg>
           </button>
+          <!-- .env 에 DEMO_MODE=1 이 있을 때만 -->
+          <button class="set-row" id="demoRow" onclick="openDemoSheet()" hidden>
+            <span class="set-ic"><svg class="ic"><use href="#i-play"/></svg></span>
+            <span class="set-label">시연 모드</span>
+            <span class="set-value" id="setDemo">꺼짐</span>
+            <svg class="ic ic-sm set-go"><use href="#i-chevron"/></svg>
+          </button>
           <button class="set-row" onclick="startOnboarding()">
             <span class="set-ic"><svg class="ic"><use href="#i-restart"/></svg></span>
             <span class="set-label">처음 화면 다시 보기</span>
@@ -569,6 +581,41 @@
     <p class="sheet-desc">서버에 데이터를 보내고 있는 기기가 아래에 나타나요</p>
     <div class="device-list" id="sheetDevices"></div>
     <button class="btn btn-gray btn-block device-unlink" id="deviceUnlink" onclick="pickDevice(null, 'sheetDevices')" hidden>연결 해제</button>
+  </div>
+</div>
+
+<!-- 시연 모드 시트 (영상 촬영용: 바깥 값만 바꿔서 실제 판단으로 창문을 움직임) -->
+<div class="sheet-backdrop" id="demoSheet" onclick="backdropClose(event)">
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="demoTitle">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <h2 id="demoTitle">시연 모드</h2>
+      <button class="icon-btn" onclick="closeSheet('demoSheet')" aria-label="닫기"><svg class="ic"><use href="#i-x"/></svg></button>
+    </div>
+    <p class="sheet-desc">바깥 값만 바꿔서 창문을 움직여요. 실내 센서와 빗물 센서는 실제 값이에요.</p>
+    <p class="demo-state" id="demoState"></p>
+    <p class="demo-warn" id="demoWarn" hidden></p>
+
+    <div class="demo-presets" id="demoPresets">
+      <button data-preset="clear" onclick="applyDemoPreset('clear')">맑고 깨끗함</button>
+      <button data-preset="rain" onclick="applyDemoPreset('rain')">비</button>
+      <button data-preset="wind" onclick="applyDemoPreset('wind')">강풍</button>
+      <button data-preset="bad" onclick="applyDemoPreset('bad')">미세먼지 나쁨</button>
+      <button data-preset="vbad" onclick="applyDemoPreset('vbad')">매우 나쁨</button>
+    </div>
+
+    <div class="demo-form">
+      <label>초미세먼지<input type="number" id="demoPm25" min="0" max="999" step="any" inputmode="decimal" placeholder="실제 값"></label>
+      <label>미세먼지<input type="number" id="demoPm10" min="0" max="999" step="any" inputmode="decimal" placeholder="실제 값"></label>
+      <label>바람 (m/s)<input type="number" id="demoWind" min="0" max="60" step="any" inputmode="decimal" placeholder="실제 값"></label>
+      <label>비<select id="demoRain"><option value="">실제 값</option><option value="0">없음</option><option value="1">비</option></select></label>
+    </div>
+    <p class="schedule-error" id="demoError" role="alert"></p>
+    <button class="btn btn-primary btn-block" onclick="applyDemoForm()">입력한 값 적용</button>
+    <div class="btn-pair demo-actions">
+      <button class="btn btn-gray" id="demoSkip" onclick="skipDemoRest()" disabled>쉬는 시간 건너뛰기</button>
+      <button class="btn btn-gray" id="demoOff" onclick="stopDemo()" disabled>실제 값으로 되돌리기</button>
+    </div>
   </div>
 </div>
 
@@ -1033,7 +1080,20 @@ function rainSensorText(r){
   return `${r.raining ? '비 감지 · ' : ''}${r.level} (${fmt(r.value, 2)})`;
 }
 
+let detailType = null;   // 자세히 보기 창에 보여 주는 내용
+
 function openDetail(type){
+  detailType = type;
+  renderDetail(type);
+  openSheet('detailSheet');
+}
+
+// 창이 열려 있으면 새로 받은 값으로 다시 그림 (2초마다 refresh 에서 부름)
+function refreshDetail(){
+  if(detailType && $('detailSheet').classList.contains('open')) renderDetail(detailType);
+}
+
+function renderDetail(type){
   const body = $('detailBody');
   const title = $('detailTitle');
 
@@ -1101,7 +1161,7 @@ function openDetail(type){
     }
   }
 
-  openSheet('detailSheet');
+  body.insertAdjacentHTML('afterbegin', demoNote(type));
 }
 
 // ════════════════════════════════════════════════════
@@ -1315,6 +1375,107 @@ async function obScheduleLater(){
   } catch(e){
     toast('저장하지 못했어요: ' + e.message, true);
   }
+}
+
+// ════════════════════════════════════════════════════
+// 시연 모드 (영상 촬영용, .env 에 DEMO_MODE=1 이 있을 때만)
+// 바깥 값만 바꾸고, 판단은 서버의 실제 코드가 그대로 함
+// ════════════════════════════════════════════════════
+const DEMO_PRESETS = {
+  clear: { pm25: 5,   pm10: 15,  wind: 1, rain: false },
+  rain:  { pm25: 5,   pm10: 15,  wind: 1, rain: true },
+  wind:  { pm25: 5,   pm10: 15,  wind: 8, rain: false },
+  bad:   { pm25: 50,  pm10: 100, wind: 1, rain: false },
+  vbad:  { pm25: 100, pm10: 200, wind: 1, rain: false },
+};
+const DEMO_INPUTS = { pm25: 'demoPm25', pm10: 'demoPm10', wind: 'demoWind' };
+let demoBusy = false;   // 버튼을 연달아 눌러 요청이 겹치지 않게
+
+function renderDemo(s){
+  const d = s.demo || {};
+  $('demoBar').hidden = !d.active;
+  $('demoRow').hidden = !d.enabled;
+  $('setDemo').textContent = d.active ? '켜짐' : '꺼짐';
+  $('demoState').textContent = d.active ? `켜짐 · ${remainText(d.remaining)} 뒤 자동으로 꺼져요` : '꺼짐 · 상황을 고르면 켜져요';
+  $('demoState').classList.toggle('on', !!d.active);
+  document.querySelectorAll('#demoPresets button').forEach(b => {
+    const on = !!d.active && b.dataset.preset === d.preset;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on);
+  });
+  const warn = [
+    s.mode === 'manual' && '지금은 수동 모드라 창문이 움직이지 않아요. 자동 모드로 바꿔 주세요.',
+    s.vent_cycle_test && '환기 테스트 모드도 켜져 있어서 환기와 쉬는 시간이 실제와 달라요. .env 의 VENT_CYCLE_TEST 를 끄고 서버를 다시 켜 주세요.',
+  ].filter(Boolean);
+  $('demoWarn').hidden = !warn.length;
+  $('demoWarn').textContent = warn.join(' ');
+  $('demoSkip').disabled = demoBusy || !d.active || !s.vent_rest_remaining;
+  $('demoOff').disabled = demoBusy || !d.active;
+}
+
+// 입력칸 채우기 (정하지 않은 항목은 비움 = 실제 값)
+function fillDemoForm(values){
+  const v = values || {};
+  for(const [key, id] of Object.entries(DEMO_INPUTS)) $(id).value = has(v[key]) ? v[key] : '';
+  $('demoRain').value = has(v.rain) ? (v.rain ? '1' : '0') : '';
+  $('demoError').textContent = '';
+}
+
+function openDemoSheet(){
+  fillDemoForm((lastState.demo || {}).values);
+  openSheet('demoSheet');
+}
+
+async function callDemo(path, body, message){
+  if(demoBusy) return;
+  demoBusy = true;
+  $('demoError').textContent = '';
+  document.querySelectorAll('#demoSheet .btn, #demoPresets button').forEach(b => b.disabled = true);
+  try {
+    await api(path, body);
+    toast(message);
+  } catch(e){
+    $('demoError').textContent = e.message;
+  } finally {
+    demoBusy = false;
+    document.querySelectorAll('#demoSheet .btn, #demoPresets button').forEach(b => b.disabled = false);
+    renderDemo(lastState);
+    refresh();
+  }
+}
+
+function applyDemoPreset(name){
+  fillDemoForm(DEMO_PRESETS[name]);
+  const label = document.querySelector(`#demoPresets [data-preset="${name}"]`).textContent;
+  return callDemo('/api/demo', { ...DEMO_PRESETS[name], preset: name }, `바깥 상황을 '${label}'(으)로 바꿨어요`);
+}
+
+function applyDemoForm(){
+  const body = { preset: 'custom' };
+  for(const [key, id] of Object.entries(DEMO_INPUTS)){
+    const el = $(id);
+    if(!el.validity.valid){
+      $('demoError').textContent = `${el.parentElement.firstChild.textContent}: ${el.min}~${el.max} 사이의 숫자를 넣어 주세요`;
+      return;
+    }
+    if(el.value !== '') body[key] = Number(el.value);
+  }
+  if($('demoRain').value !== '') body.rain = $('demoRain').value === '1';
+  if(Object.keys(body).length === 1){ $('demoError').textContent = '바꿀 값을 하나 이상 정해 주세요'; return; }
+  return callDemo('/api/demo', body, '입력한 값을 적용했어요');
+}
+
+const skipDemoRest = () => callDemo('/api/demo/skip-rest', {}, '쉬는 시간을 건너뛰었어요');
+const stopDemo = () => callDemo('/api/demo/off', {}, '시연 모드를 끄고 실제 값으로 되돌렸어요').then(() => fillDemoForm(null));
+
+// 자세히 보기 맨 위: 지금 보이는 값 중 시연용으로 정한 항목
+function demoNote(type){
+  const d = lastState.demo || {};
+  if(!d.active) return '';
+  const names = { wind:'바람', rain:'비', pm25:'바깥 초미세먼지', pm10:'바깥 미세먼지' };
+  const keys = { weather:['wind', 'rain'], air:['pm25', 'pm10'], dust:['pm25', 'pm10'], source:['wind', 'rain', 'pm25', 'pm10'] }[type] || [];
+  const on = keys.filter(k => has(d.values[k])).map(k => names[k]);
+  return on.length ? `<p class="demo-warn">시연 모드예요. 시연용 값: ${on.join(', ')}</p>` : '';
 }
 
 // ════════════════════════════════════════════════════
@@ -1605,6 +1766,8 @@ async function refresh(){
     const s = await api('/api/status');
     lastState = s;
     maybeOnboard(s);
+    renderDemo(s);
+    refreshDetail();
     $('setLocation').textContent = s.station ? `${s.station} 측정소` : '설정 안 됨';
     $('setDevice').textContent = s.device || '연결 안 됨';
 
@@ -1720,7 +1883,7 @@ const EVENT_WINDOW = {
   half:   { title:'창문 반쯤 열림', cls:'half' },
   closed: { title:'창문 닫힘',      cls:'closed' },
 };
-const EVENT_KIND = { timer:'타이머', mode:'모드 변경', location:'위치 변경', schedule:'정기 환기', device:'기기 연결', rain:'빗물 센서' };
+const EVENT_KIND = { timer:'타이머', mode:'모드 변경', location:'위치 변경', schedule:'정기 환기', device:'기기 연결', rain:'빗물 센서', demo:'시연 모드' };
 const SOURCE_SHORT = { auto:'자동', manual:'직접', timer:'타이머', system:'시스템' };
 
 // 오늘이면 "15:32", 아니면 "9/21 15:32"

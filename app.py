@@ -3,6 +3,7 @@ from typing import Optional
 
 from fastapi.staticfiles import StaticFiles
 
+import functools
 import json
 import os
 import threading
@@ -21,6 +22,7 @@ from datetime import datetime, timezone, timedelta
 
 from config import (
     AUTO_INTERVAL_SECONDS,
+    DEMO_MODE,                  # ★ 시연 모드 사용 허용
     LOG_FILE,
     INDOOR_LOG_FILE,   # ★ 추가
     PORT,
@@ -109,6 +111,8 @@ state = {
     "rain_raining": False,       # 빗물 센서로 본 '지금 비가 옴'
     "rain_dry_since": None,      # 비로 판단한 뒤 마르기 시작한 시각 (ISO)
     "rain_fault": False,         # 값이 0 에 붙어 있음 → 센서 선이 빠진 것으로 보고 판단에 안 씀
+    # ── 시연 모드 ──
+    "demo": None,                # 켜져 있으면 {"values", "preset", "until", "saved"}. 저장하지 않으므로 재시작하면 꺼짐
     # ── 바깥 값 받기 ──
     "refreshing": False,         # 위치를 바꿔서 새 위치의 값을 받는 중
     "rain_outlook": None,        # 앞으로 48시간 비 소식 (단기예보, 화면 표시용)
@@ -350,6 +354,45 @@ def slot_key(slot):
 
 
 # ── 자동 판단 로직 ─────────────────────────────────────────────────────────
+# ── 시연 모드 (영상 촬영용) ────────────────────────────────────────────────
+# 실제로 받은 바깥 값(state["weather"], state["air"])은 그대로 두고, 판단하기 직전에 바꾼 항목만 시연 값으로 씀
+DEMO_SECONDS = 30 * 60             # 마지막으로 값을 바꾼 뒤 이 시간이 지나면 자동으로 꺼짐
+DEMO_TAG = "[시연] "               # 시연 중에 창문을 여닫은 기록 앞에 붙임
+# 시연이 끝나면 되돌릴 실제 운영 정보 (시연 때문에 진짜 정기 환기·쉬는 시간이 달라지지 않게)
+DEMO_KEEP = ("vent_rest_until", "vent_end_reason", "last_vent_end", "wind_hold", "slot_done")
+decide_lock = threading.RLock()    # 자동 판단과 시연 켜기/끄기를 한 번에 하나씩 (기록 순서가 섞이지 않게)
+
+
+def one_at_a_time(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with decide_lock:
+            return func(*args, **kwargs)
+    return wrapper
+
+
+def demo_outdoor(weather, air, demo):
+    """판단과 화면에 쓸 바깥 값: 시연 중이면 바꾼 항목만 시연 값으로 (원래 값은 건드리지 않음)
+    실제 값을 못 받았어도 비와 바람(날씨), 미세먼지 중 하나 이상(대기질)을 정했으면 그 값으로 시연할 수 있음"""
+    if not demo:
+        return weather, air
+    v = demo["values"]
+    wind, rain = v.get("wind"), v.get("rain")
+    if weather or (wind is not None and rain is not None):
+        weather = dict(weather or {})
+        if wind is not None:
+            weather.update(wind_speed=wind, wind_judge=wind, wind_observed=wind)
+        if rain is not None:
+            weather.update(precipitation_code=int(rain), precipitation="rain" if rain else "none")
+            if not rain:
+                weather.update(sky="clear", sky_code=1)
+    pm = {k: v[k] for k in ("pm25", "pm10") if v.get(k) is not None}
+    if pm:
+        air = {k: x for k, x in (air or {}).items() if k not in {f"{p}_{s}" for p in pm for s in ("flag", "from", "at")}}
+        air = {"pm25": None, "pm10": None, **air, **pm}
+    return weather, air
+
+
 def judge_context(snap, now_dt, slot_due):
     """상태 → decide_window 가 보는 '지금 상황'
     vent: 진행 중인 환기 / resting: 환기 후 쉬는 중 / slot_due: 정기 환기를 할 차례"""
@@ -366,6 +409,7 @@ def judge_context(snap, now_dt, slot_due):
         "rest_left": max(0, round((rest - now_dt).total_seconds())) if rest else 0,
         "wind_hold": bool(snap.get("wind_hold")),
         "rain_sensor": rain_sensor_on(snap, now_dt),
+        "demo": bool(snap.get("demo")),
         "slot_due": slot_due,
         "slot_label": slot.strftime("%H:%M") if slot else None,
         "next_label": next_slot(now_dt).strftime("%H:%M"),
@@ -523,7 +567,9 @@ def explain_window(weather, air, indoor, decision, ctx=None):
             add("outdoor", "ok", "바깥 공기가 괜찮아요", detail)
 
     # 4) 정기 환기 (하루 3번)
-    if not VENT_CYCLE_TEST:
+    if ctx.get("demo"):
+        add("schedule", "none", "시연 중에는 정기 환기를 하지 않아요", "")
+    elif not VENT_CYCLE_TEST:
         if venting and trigger == "schedule":
             add("schedule", "open", "정기 환기 시간이에요", ctx.get("slot_label") or "", True)
         elif ctx.get("slot_due"):
@@ -605,6 +651,11 @@ def add_event(kind, reason, source, window_status=None):
     _db_safe("활동 기록 저장", db.add_event, now_local(), kind, reason, source, window_status)
 
 
+def demo_tag():
+    """시연 중이면 기록 앞에 붙일 말"""
+    return DEMO_TAG if state.get("demo") else ""
+
+
 def save_settings():
     """재시작해도 유지할 설정(모드·위치·측정소) 저장"""
     with state_lock:
@@ -677,6 +728,8 @@ def run_auto_cycle():
         decision = apply_auto_decision(weather, air, indoor)
     else:
         decision = {"window_status": window, "rule": "manual", "reason": "수동 모드"}
+    if decision.get("demo"):       # 바깥 기록에는 실제 값만. 시연 값으로 한 판단 이유는 남기지 않음
+        decision = {"window_status": decision["window_status"], "rule": "demo", "reason": "시연 모드"}
     save_log(weather, air, decision)
     return decision
 
@@ -708,6 +761,8 @@ def update_schedule(now_dt):
     돌려주는 값: (지금 정기 환기를 할 차례인가, 활동 기록에 남길 말들)
     - 정기 시각 전 1시간 안에 환기했으면 그 회차는 생략
     - 비·강풍 등으로 못 열면 30분 동안 다시 시도하고, 그래도 못 열면 건너뜀"""
+    if state.get("demo"):
+        return False, []                               # 시연 중: 정기 환기를 하지 않고 건너뜀 기록도 남기지 않음
     if VENT_CYCLE_TEST:
         return True, []                                # 테스트 모드: 쉬는 시간만 끝나면 늘 정기 환기 차례
     notes = []
@@ -736,6 +791,8 @@ def update_schedule(now_dt):
 
 def slot_due_now(snap, now_dt):
     """정기 환기 차례인가 (상태를 바꾸지 않고 보기만 — 대시보드 표시용)"""
+    if snap.get("demo"):
+        return False
     if VENT_CYCLE_TEST:
         return True
     slot = current_slot(now_dt)
@@ -750,11 +807,14 @@ def clear_vent():
     state["vent_short"] = False
 
 
+@one_at_a_time
 def apply_auto_decision(weather, air, indoor, quiet=False):
     """판단하고 그 결과를 상태에 반영
     quiet=True: 1초마다 다시 볼 때 사용. 바뀐 게 없으면 아무것도 건드리지 않음"""
     now_dt = datetime.now(KST)
     with state_lock:
+        demo = state.get("demo")
+        weather, air = demo_outdoor(weather, air, demo)
         # 강풍으로 닫았으면 바람이 충분히 잦아들 때까지 유지
         wind = judge_wind(weather) or 0
         state["wind_hold"] = wind >= WIND_CLOSE or (bool(state.get("wind_hold")) and wind >= WIND_REOPEN)
@@ -762,6 +822,7 @@ def apply_auto_decision(weather, air, indoor, quiet=False):
         slot_due, notes = update_schedule(now_dt)
         ctx = judge_context(state, now_dt, slot_due)
         decision = decide_window(weather, air, usable_indoor(indoor, now_dt), ctx)
+        decision["demo"] = bool(demo)
 
         prev_status = state["window_status"]
         was_venting = bool(state.get("vent_end_at"))
@@ -801,7 +862,7 @@ def apply_auto_decision(weather, air, indoor, quiet=False):
 
     # 자동 판단은 상태가 바뀔 때만 기록 (같은 기록이 계속 쌓이지 않게)
     if prev_status != decision["window_status"]:
-        add_event("window", decision["reason"], "auto", decision["window_status"])
+        add_event("window", (DEMO_TAG if demo else "") + decision["reason"], "auto", decision["window_status"])
     return decision
 
 
@@ -824,8 +885,78 @@ def recheck_auto():
         if state["mode"] != "auto" or state.get("refreshing"):   # 새 위치 값을 받는 중이면 기다림
             return
         weather, air, indoor = state.get("weather"), state.get("air"), state.get("indoor")
-    if weather and air:        # 첫 자동 판단(날씨·공기 수신) 이후부터
+        ready = all(demo_outdoor(weather, air, state.get("demo")))
+    if ready:                  # 첫 자동 판단(날씨·공기 수신) 이후부터
         apply_auto_decision(weather, air, indoor, quiet=True)
+
+
+def _close_for_demo_switch():
+    """시연을 켜고 끌 때 자동 모드로 열려 있던 환기를 여기서 끊음 (state_lock 을 잡은 채로 호출). 끊었으면 True
+    실제 환기와 시연 환기가 한 구간으로 섞이지 않게 하려는 것. 바로 다시 판단하므로 열려 있어야 하면 곧바로 다시 열림"""
+    was_open = state["mode"] == "auto" and state["window_status"] == "open"
+    if was_open:
+        state["window_status"] = "closed"
+    clear_vent()
+    state["slot_pending"] = None
+    state["last_rule"] = None          # 같은 규칙이어도 이유 문구를 새로 쓰게
+    state["updated_at"] = now_str()
+    return was_open
+
+
+@one_at_a_time
+def start_demo(values, preset):
+    """시연 모드 켜기. 이미 켜져 있으면 값만 바꾸고 자동 꺼짐 시간을 다시 셈"""
+    now_dt = datetime.now(KST)
+    with state_lock:
+        first, was_open = state["demo"] is None, False
+        if first:
+            was_open = _close_for_demo_switch()
+            if was_open:                               # 하던 실제 환기는 여기서 끝난 것으로 봄
+                state["last_vent_end"] = now_dt.isoformat()
+                state["vent_end_reason"] = None
+                state["vent_rest_until"] = (now_dt + timedelta(seconds=rest_seconds())).isoformat()
+            saved = {k: state[k] for k in DEMO_KEEP}
+            state.update(vent_rest_until=None, vent_end_reason=None, wind_hold=False)
+        else:
+            saved = state["demo"]["saved"]
+        state["demo"] = {"values": values, "preset": preset, "saved": saved,
+                         "until": (now_dt + timedelta(seconds=DEMO_SECONDS)).isoformat()}
+        state["last_rule"] = None
+        state["updated_at"] = now_str()
+    if was_open:
+        add_event("window", "시연 모드 시작 → 닫힘", "auto", "closed")
+    if first:
+        add_event("demo", "시연 모드 켜짐", "manual")
+    print(f"[DEMO {now_str()}] {'켜짐' if first else '값 변경'}: {values}")
+    recheck_auto()
+
+
+@one_at_a_time
+def end_demo(reason="시연 모드 꺼짐", source="manual"):
+    """시연 모드 끄기: 시연 전 운영 정보를 되돌리고 실제 값으로 다시 판단. 켜져 있었으면 True"""
+    with state_lock:
+        demo = state["demo"]
+        if demo is None:
+            return False
+        was_open = _close_for_demo_switch()
+        state.update(demo["saved"])
+        state["demo"] = None
+    if was_open:
+        add_event("window", DEMO_TAG + "시연 모드 종료 → 닫힘", "auto", "closed")
+    add_event("demo", reason, source)
+    print(f"[DEMO {now_str()}] {reason}")
+    recheck_auto()
+    return True
+
+
+@one_at_a_time
+def expire_demo():
+    """마지막으로 값을 바꾼 뒤 30분이 지났으면 시연 모드를 끔 (1초마다 확인)"""
+    with state_lock:
+        demo = state["demo"]
+        expired = demo and datetime.now(KST) >= datetime.fromisoformat(demo["until"])
+    if expired:
+        end_demo("30분이 지나 시연 모드를 자동으로 껐어요", "system")
 
 
 _last_cleanup = datetime.now(KST)
@@ -847,6 +978,7 @@ def timer_worker():
     while not stop_event.is_set():
         try:
             cleanup_daily()
+            expire_demo()
             recheck_auto()
 
             with state_lock:
@@ -869,7 +1001,7 @@ def timer_worker():
                         state["timer_end_at"] = None
                         state["timer_duration"] = None
                         state["updated_at"] = now_str()
-                    add_event("window", "타이머 만료로 자동 닫힘", "timer", "closed")
+                    add_event("window", demo_tag() + "타이머 만료로 자동 닫힘", "timer", "closed")
         except Exception as exc:
             print(f"[Timer] 체크 실패: {exc}")
             
@@ -898,6 +1030,14 @@ class ScheduleRequest(BaseModel):
 class LocationRequest(BaseModel):
     lat: float
     lng: float
+
+class DemoRequest(BaseModel):
+    """시연 모드에서 쓸 바깥 값 (비워 둔 항목은 실제 값 사용)"""
+    pm25: Optional[float] = Field(None, ge=0, le=999, allow_inf_nan=False)
+    pm10: Optional[float] = Field(None, ge=0, le=999, allow_inf_nan=False)
+    wind: Optional[float] = Field(None, ge=0, le=60, allow_inf_nan=False)
+    rain: Optional[bool] = None
+    preset: Literal["clear", "rain", "wind", "bad", "vbad", "custom"] = "custom"
 
 class OnboardingRequest(BaseModel):
     done: bool = True
@@ -935,6 +1075,8 @@ async def get_status():
     with state_lock:
         snap = dict(state)
     now_dt = datetime.now(KST)
+    demo = snap["demo"]
+    snap["weather"], snap["air"] = demo_outdoor(snap["weather"], snap["air"], demo)   # 시연 중이면 화면도 시연 값으로
     indoor_now = usable_indoor(snap["indoor"], now_dt)
     ctx = judge_context(snap, now_dt, slot_due_now(snap, now_dt))
     live = decide_window(snap["weather"], snap["air"], indoor_now, ctx)
@@ -946,7 +1088,12 @@ async def get_status():
     snap["vent_remaining"] = remain(snap.get("vent_end_at"))
     rest = remain(snap.get("vent_rest_until"))
     snap["vent_rest_remaining"] = rest if rest else None
-    snap["next_vent_at"] = None if VENT_CYCLE_TEST else ctx["next_label"]      # 다음 정기 환기 시각 "HH:MM"
+    snap["demo"] = {                                                             # 시연 모드 (enabled: 메뉴를 보여 줄지)
+        "enabled": DEMO_MODE, "active": bool(demo),
+        "preset": demo["preset"] if demo else None, "values": demo["values"] if demo else None,
+        "remaining": remain(demo["until"]) if demo else None,
+    }
+    snap["next_vent_at"] = None if VENT_CYCLE_TEST or demo else ctx["next_label"]      # 다음 정기 환기 시각 "HH:MM"
     snap["vent_cycle_test"] = VENT_CYCLE_TEST
     snap["vent_schedule_set"] = bool(snap.get("vent_schedule"))                 # False 면 대시보드가 처음 한 번 시각을 물어봄
     snap["vent_schedule"] = list(snap.get("vent_schedule") or VENT_SCHEDULE)
@@ -1024,8 +1171,47 @@ async def control_window(req: WindowRequest):
             state["timer_duration"] = None
 
     print(f"[MANUAL {now_str()}] 창문 → {req.status}")
-    add_event("window", "직접 열기" if req.status == "open" else "직접 닫기", "manual", req.status)
+    add_event("window", demo_tag() + ("직접 열기" if req.status == "open" else "직접 닫기"), "manual", req.status)
     return {"ok": True, "status": req.status}
+
+# ── 시연 모드 ─────────────────────────────────────────────────────────────
+def _need_demo_mode():
+    if not DEMO_MODE:
+        raise HTTPException(403, "시연 모드를 쓰려면 .env 에 DEMO_MODE=1 을 넣고 서버를 다시 켜 주세요")
+
+
+@app.post("/api/demo")
+async def set_demo(req: DemoRequest):
+    """시연 모드 켜기 / 값 바꾸기 → 그 값으로 바로 다시 판단 (실내 센서와 빗물 센서는 실제 값)"""
+    _need_demo_mode()
+    values = {k: v for k, v in req.model_dump(exclude={"preset"}).items() if v is not None}
+    if not values:
+        raise HTTPException(400, "바꿀 값을 하나 이상 정해 주세요")
+    start_demo(values, req.preset)
+    return {"ok": True, "values": values}
+
+
+@app.post("/api/demo/off")
+async def stop_demo():
+    """시연 모드 끄기 → 실제 값으로 바로 다시 판단"""
+    _need_demo_mode()
+    return {"ok": True, "changed": end_demo()}
+
+
+@app.post("/api/demo/skip-rest")
+async def skip_demo_rest():
+    """환기 후 쉬는 시간 건너뛰기 (시연 중에만)"""
+    _need_demo_mode()
+    with decide_lock:
+        with state_lock:
+            if state["demo"] is None:
+                raise HTTPException(409, "시연 모드가 꺼져 있어요")
+            state["vent_rest_until"] = None
+            state["last_rule"] = None
+            state["updated_at"] = now_str()
+        recheck_auto()
+    return {"ok": True}
+
 
 # ── 기기 (라즈베리파이) ───────────────────────────────────────────────────
 DEVICE_ONLINE_SECONDS = 60     # 이 안에 데이터를 보낸 기기만 '연결할 수 있는 기기'로 보여 줌
@@ -1148,14 +1334,16 @@ async def get_air_history(hours: int = 1, day: Optional[Literal["today", "yester
 
 
 def day_vents(start, end):
-    """start~end 사이에 창문이 열려 있던 구간 [{"start", "end"(None=지금도 열림), "open_reason", "close_reason"}]
+    """start~end 사이에 창문이 열려 있던 구간 [{"start", "end"(None=지금도 열림), "open_reason", "close_reason", "demo"}]
     그 전에 열려서 start 를 넘긴 구간도 잡으려고 하루 앞부터 읽고 범위에 맞게 자름"""
     vents, cur = [], None
     for ts, kind, status, reason in db.get_day_events(start - timedelta(days=1), end):
         if kind != "window" or status is None:
             continue
         if status != "closed":
-            cur = cur or {"start": ts, "open_reason": reason}
+            demo = (reason or "").startswith(DEMO_TAG)
+            if cur is None or cur["demo"] != demo:     # 닫힘 기록 없이 실제 ↔ 시연이 바뀜 = 재시작 흔적 → 새로 시작한 것으로 봄
+                cur = {"start": ts, "open_reason": reason, "demo": demo}
         elif cur is not None:
             vents.append({**cur, "end": ts, "close_reason": reason})
             cur = None
@@ -1246,8 +1434,10 @@ def open_kind(reason):
 
 
 def close_kind(reason):
-    """창문이 닫힌 이유 → no_air / rain / wind / outdoor / early / time / manual / timer / None"""
+    """창문이 닫힌 이유 → no_air / rain / wind / outdoor / early / time / manual / timer / None (시연으로 닫힌 것도 None)"""
     reason = reason or ""
+    if reason.startswith(DEMO_TAG):
+        return None
     for word, kind in (("정보 없음", "no_air"), ("강수", "rain"), ("빗물", "rain"), ("강풍", "wind"), ("대기질", "outdoor"), ("바깥", "outdoor"),
                        ("충분히", "early"), ("환기 끝", "time"), ("직접", "manual"), ("타이머", "timer")):
         if word in reason:
@@ -1272,6 +1462,8 @@ def day_summary(day):
     now = now_local()
     vents = []
     for v in day_vents(start, end):
+        if v["demo"]:                                  # 시연으로 연 것은 하루 요약에서 뺌 (추이 차트의 띠에는 표시)
+            continue
         stop = v["end"] or now
         seconds = (stop - v["start"]).total_seconds()
         vents.append({
@@ -1407,7 +1599,7 @@ async def set_timer(req: TimerRequest):
 
     reason = (f"직접 열기 · {req.duration_seconds // 60}분 뒤 자동 닫힘"
               if req.duration_seconds > 0 else "직접 열기 · 계속 열어둠")
-    add_event("window", reason, "manual", "open")
+    add_event("window", demo_tag() + reason, "manual", "open")
     return {"ok": True}
 
 
@@ -1483,6 +1675,8 @@ async def startup():
     threading.Thread(target=auto_worker, daemon=True).start()
     threading.Thread(target=timer_worker, daemon=True).start()
     print("[INIT] 워커 시작")
+    if DEMO_MODE:
+        print("[INIT] ★ 시연 모드를 쓸 수 있어요 (설정 탭 → 시연 모드). 촬영이 끝나면 .env 에서 DEMO_MODE 를 지워 주세요")
     if VENT_CYCLE_TEST:
         print(f"[INIT] ★ 환기 주기 테스트 모드: {VENT_CYCLE_OPEN_SECONDS}초 열기 → {VENT_CYCLE_CLOSE_SECONDS}초 닫기 반복")
 

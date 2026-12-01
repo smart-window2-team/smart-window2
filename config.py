@@ -41,6 +41,10 @@ VENT_CYCLE_TEST = os.getenv("VENT_CYCLE_TEST", "0") == "1"
 VENT_CYCLE_OPEN_SECONDS = int(os.getenv("VENT_CYCLE_OPEN_SECONDS", "60"))
 VENT_CYCLE_CLOSE_SECONDS = int(os.getenv("VENT_CYCLE_CLOSE_SECONDS", "30"))
 
+# ── 시연 모드 (영상 촬영용) ───────────────────────────
+# .env 에 DEMO_MODE=1 을 넣으면 설정 탭에서 바깥 값을 바꿔 시연할 수 있음 (기본은 꺼짐 → 메뉴도 API 도 막힘)
+DEMO_MODE = os.getenv("DEMO_MODE", "0") == "1"
+
 # ── 데이터베이스 (MySQL) ─────────────────────────────
 # 접속 정보는 .env 에 적습니다. DB_NAME 은 MySQL 안에 만든 데이터베이스 이름 (표는 서버가 자동으로 만듦)
 DB_HOST = os.getenv("DB_HOST", "localhost")
